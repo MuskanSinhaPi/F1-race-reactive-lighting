@@ -1247,6 +1247,19 @@ void setup() {
   int lastCompletedRound = currentRound;
   checkSeasonRollover(lastCompletedRound); // PATCH: reset per-season WDC state on rollover
   fetchNextRaceFromJolpica();
+  // Establish today's race state from the clock immediately on boot.
+  // Do not wait for a Pi /update push or mode toggle.
+  int phase = getRacePhase();
+  
+  if (phase == 1 || phase == 2) {
+    raceSunday = true;
+  } else {
+    raceSunday = false;
+  }
+  
+  if (phase == 2) {
+    raceIsLive = true;
+  }
   lastKnownFinishedRound = lastCompletedRound;
   // PATCH: no longer sets wdcConfirmed=true here — see the matching comment
   // in PATH B for why that was wrong (this fires on every normal boot, not
@@ -1271,7 +1284,10 @@ void updateInfoLine() {
   if (seasonScreenActive) tft.print("SEASON COMPLETE!");
   else if (raceFinished)  tft.print("RACE COMPLETE");
   else if (raceCancelled) tft.print("RACE CANCELLED");
-  else if (raceSunday)    tft.print("RACE IN PROGRESS");
+  else if (raceIsLive || getRacePhase() == 2)
+    tft.print("RACE IN PROGRESS");
+  else if (raceSunday)
+    tft.print("RACE TODAY");
   else                    tft.print("NO RACE TODAY");
 }
 
@@ -1459,7 +1475,6 @@ void handleIncoming() {
 void loop() {
   checkButton();
   maintainWiFi();
-  checkLightsOutCountdown();
 
   // ── Autonomous race-day detection ─────────────────────────────────────────
   // Do NOT depend solely on Pi push to set raceSunday.
@@ -1475,6 +1490,7 @@ void loop() {
       Serial.println("Auto raceSunday = true (phase " + String(phase) + ")");
     }
   }
+  checkLightsOutCountdown();
 
   // PATCH: post-finish cleanup, the next-race refetch retry, and WDC polling
   // used to all be driven by getRacePhase()==4. That broke the moment we
@@ -1679,11 +1695,22 @@ void drawMainScreen() {
   if (currentMode == MODE_DISPLAY) {
     tft.print(wdcConfirmed ? "WDC CHAMPION" : "DEFENDING WDC");
   } else if (currentMode == MODE_LIVE) {
-    if (lastGPName[0] != '\0') {
-      char label[27], gpShort[14]; strncpy(gpShort, lastGPName, 13); gpShort[13] = '\0';
-      snprintf(label, sizeof(label), "Last GP: %s", gpShort); tft.print(label);
-    } else { tft.print("Last GP: ---"); }
-  } else { tft.print("CONSTRUCTOR"); }
+    if (raceIsLive || getRacePhase() == 2) {
+        tft.print("Leading the Race Now:");
+    } else {
+        if (lastGPName[0] != '\0') {
+            char label[27], gpShort[14];
+            strncpy(gpShort, lastGPName, 13);
+            gpShort[13] = '\0';
+            snprintf(label, sizeof(label), "Last GP: %s | P1:", gpShort);
+            tft.print(label);
+        } else {
+            tft.print("Last GP: --- | P1:");
+        }
+    }
+  } else { 
+    tft.print("CONSTRUCTOR"); 
+  }
   tft.fillRect(8, 43, 148, 20, C_PANEL);
   tft.setTextColor(teamTFTColor[currentTeamID]); tft.setTextSize(2);
   tft.setCursor(8, 45); tft.print(teamNames[currentTeamID]);
@@ -1698,7 +1725,10 @@ void drawMainScreen() {
   if (seasonScreenActive) tft.print("SEASON COMPLETE!");
   else if (raceFinished)  tft.print("RACE COMPLETE");
   else if (raceCancelled) tft.print("RACE CANCELLED");
-  else if (raceSunday)    tft.print("RACE IN PROGRESS");
+  else if (raceIsLive || getRacePhase() == 2)
+      tft.print("RACE IN PROGRESS");
+  else if (raceSunday)
+    tft.print("RACE TODAY");
   else                    tft.print("NO RACE TODAY");
   tft.drawFastHLine(0, 112, 160, C_BORDER);
   tft.fillRect(0, 113, 160, 15, C_PANEL);
@@ -1769,9 +1799,27 @@ void updateTeamDisplay(int teamID, bool isLive) {
   tft.setTextColor(C_GREY); tft.setTextSize(1); tft.setCursor(8, 33);
   if (currentMode == MODE_DISPLAY) {
     tft.print(wdcConfirmed ? "WDC CHAMPION" : "DEFENDING WDC");
-  } else if (isLive) {
-  tft.print("Leading the Race Now:");
-  } else { tft.print("CONSTRUCTOR"); }
+
+  } else if (currentMode == MODE_LIVE) {
+
+    if (raceIsLive || getRacePhase() == 2) {
+      tft.print("Leading the Race Now:");
+    } else {
+      if (lastGPName[0] != '\0') {
+        char label[27], gpShort[14];
+        strncpy(gpShort, lastGPName, 13);
+        gpShort[13] = '\0';
+
+        snprintf(label, sizeof(label), "Last GP: %s | P1:", gpShort);
+        tft.print(label);
+      } else {
+        tft.print("Last GP: --- | P1:");
+      }
+    }
+
+  } else {
+    tft.print("CONSTRUCTOR");
+  }
   tft.fillRect(8, 43, 148, 20, C_PANEL);
   tft.setTextColor(teamTFTColor[teamID]); tft.setTextSize(2);
   tft.setCursor(8, 45); tft.print(teamNames[teamID]);
