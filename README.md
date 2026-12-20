@@ -82,8 +82,8 @@ During a race the strip glows in the P1 constructor's colour and pulses. Leaders
       <sub><b>Electronics</b></sub>
     </td>
     <td align="center" width="33%">
-      <a href="https://youtube.com/shorts/0bZ0NmNNc0Q"><img src="https://img.youtube.com/vi/0bZ0NmNNc0Q/hqdefault.jpg" alt="Lights out" width="100%"></a><br>
-      <sub><b>▶ Lights out</b></sub>
+      <a href="https://youtube.com/shorts/0bZ0NmNNc0Q"><img src="https://img.youtube.com/vi/0bZ0NmNNc0Q/hqdefault.jpg" alt="Mode Toggle" width="100%"></a><br>
+      <sub><b>▶ Mode Toggle </b></sub>
     </td>
     <td align="center" width="33%">
       <a href="https://youtube.com/shorts/2ph6uqRt__w"><img src="https://img.youtube.com/vi/2ph6uqRt__w/hqdefault.jpg" alt="Live race" width="100%"></a><br>
@@ -92,12 +92,12 @@ During a race the strip glows in the P1 constructor's colour and pulses. Leaders
   </tr>
   <tr>
     <td align="center" width="33%">
-      <a href="https://youtube.com/shorts/jd6rYznQuts"><img src="https://img.youtube.com/vi/jd6rYznQuts/hqdefault.jpg" alt="Mode toggle" width="100%"></a><br>
-      <sub><b>▶ Mode toggle</b></sub>
+      <a href="https://youtube.com/shorts/jd6rYznQuts"><img src="https://img.youtube.com/vi/jd6rYznQuts/hqdefault.jpg" alt="Race Finish" width="100%"></a><br>
+      <sub><b>▶ Race Finish</b></sub>
     </td>
     <td align="center" width="33%">
-      <a href="https://youtube.com/shorts/bmpEt9L8Thk"><img src="https://img.youtube.com/vi/bmpEt9L8Thk/hqdefault.jpg" alt="Race finish" width="100%"></a><br>
-      <sub><b>▶ Race finish</b></sub>
+      <a href="https://youtube.com/shorts/bmpEt9L8Thk"><img src="https://img.youtube.com/vi/bmpEt9L8Thk/hqdefault.jpg" alt="Lights Out" width="100%"></a><br>
+      <sub><b>▶ Lights Out</b></sub>
     </td>
     <td align="center" width="33%">
       <a href="https://youtube.com/shorts/ID_WDC"><img src="https://img.youtube.com/vi/ID_WDC/hqdefault.jpg" alt="WDC celebration" width="100%"></a><br>
