@@ -139,7 +139,7 @@ Time is held in **true UTC** internally, so every countdown and phase comparison
 
 ### Circuit schematic
 
-![Wiring schematic](docs/wiring-schematic.svg)
+![Wiring schematic](assets/wiring-schematic.svg)
 
 The diagram above is a Fritzing-style schematic of the full build. The tables below list the same connections pin by pin.
 
