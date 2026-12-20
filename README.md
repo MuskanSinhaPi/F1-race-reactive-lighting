@@ -73,6 +73,39 @@ During a race the strip glows in the P1 constructor's colour and pulses. Leaders
 - 13-mode button cycle: DISPLAY (defending champion), LIVE, or lock to any of the 11 constructors.
 
 ---
+## Demo
+
+<table>
+  <tr>
+    <td align="center" width="33%">
+      <img src="assets/electronics.png" alt="Electronics build" width="100%"><br>
+      <sub><b>Electronics</b></sub>
+    </td>
+    <td align="center" width="33%">
+      <a href="https://youtube.com/shorts/0bZ0NmNNc0Q"><img src="https://img.youtube.com/vi/0bZ0NmNNc0Q/hqdefault.jpg" alt="Lights out" width="100%"></a><br>
+      <sub><b>▶ Lights out</b></sub>
+    </td>
+    <td align="center" width="33%">
+      <a href="https://youtube.com/shorts/2ph6uqRt__w"><img src="https://img.youtube.com/vi/2ph6uqRt__w/hqdefault.jpg" alt="Live race" width="100%"></a><br>
+      <sub><b>▶ Live race</b></sub>
+    </td>
+  </tr>
+  <tr>
+    <td align="center" width="33%">
+      <a href="https://youtube.com/shorts/jd6rYznQuts"><img src="https://img.youtube.com/vi/jd6rYznQuts/hqdefault.jpg" alt="Mode toggle" width="100%"></a><br>
+      <sub><b>▶ Mode toggle</b></sub>
+    </td>
+    <td align="center" width="33%">
+      <a href="https://youtube.com/shorts/bmpEt9L8Thk"><img src="https://img.youtube.com/vi/bmpEt9L8Thk/hqdefault.jpg" alt="Race finish" width="100%"></a><br>
+      <sub><b>▶ Race finish</b></sub>
+    </td>
+    <td align="center" width="33%">
+      <a href="https://youtube.com/shorts/ID_WDC"><img src="https://img.youtube.com/vi/ID_WDC/hqdefault.jpg" alt="WDC celebration" width="100%"></a><br>
+      <sub><b>▶ WDC celebration</b></sub>
+    </td>
+  </tr>
+</table>
+--
 
 ## System architecture
 
