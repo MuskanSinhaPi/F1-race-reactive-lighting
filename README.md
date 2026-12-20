@@ -139,7 +139,7 @@ Time is held in **true UTC** internally, so every countdown and phase comparison
 
 ### Circuit schematic
 
-![Wiring schematic](assets/wiring-schematic.svg)
+![Wiring schematic](docs/wiring-schematic.svg)
 
 The diagram above is a Fritzing-style schematic of the full build. The tables below list the same connections pin by pin.
 
@@ -479,22 +479,45 @@ No API keys are required. Jolpica requests carry a `User-Agent` of `F1LiveContro
 | Adafruit GFX + Adafruit ST7735/ST7789 | TFT |
 | FastLED or Adafruit NeoPixel | Nano sketch only |
 
-### Required library patch: WebSocket message size (ESP8266 memory)
+### Required library patch: reduce the TLS buffers (ESP8266 memory)
 
-The F1 feed sends large JSON frames, especially the initial snapshot right after subscribing. With the stock ArduinoWebsockets settings, receiving a large frame on the ESP8266 could overflow its buffer and crash the board, so the build needs a one-time edit to a message/packet length limit inside the library's headers. **Re-apply this edit after every library update or reinstall**, because the change lives inside the installed library folder (`Documents/Arduino/libraries/ArduinoWebsockets/src/...`), not in the sketch.
+Out of the box, ArduinoWebsockets 0.5.4 never sets the TLS buffer sizes on the ESP8266, so BearSSL falls back to its large default receive buffer (about 16 kB). Together with the F1 feed's large JSON frames and the rest of the firmware, that exhausts the ESP8266's heap and the board crashes or resets when the socket connects or a big frame arrives. The fix is a one-line edit that shrinks the buffers. It lives inside the installed library, not the sketch, so **re-apply it after every library update or reinstall**.
 
-| Item | Value used in this build |
-|------|--------------------------|
-| Library file edited | `<FILL IN: path of the header you edited>` |
-| Constant changed | `<FILL IN: constant name>` |
-| Stock value | `<FILL IN>` |
-| Value used | `<FILL IN>` |
+File: `Documents/Arduino/libraries/ArduinoWebsockets/src/tiny_websockets/network/esp8266/esp8266_tcp.hpp`
 
-Guidance for choosing the value:
-- Set it to the **smallest value that fits the largest frame you actually receive**. Every extra byte is taken from the ESP8266's roughly 40 kB of usable heap, which the TLS socket, the TFT and the HTTP server also share. To measure, temporarily add `Serial.println(data.length());` at the top of `f1OnMessage()` and watch the log through a race weekend.
-- The firmware already keeps frames small: it subscribes to `SessionStatus` + `SessionInfo` before lights-out and to `TopThree` only afterwards, and `processF1TopThree()` scans the text instead of parsing it as JSON. A larger limit should be a safety margin, not the main defence.
-- `connectIntegratedF1()` refuses to open the socket if free heap is under 18 kB or the largest free block is under 10 kB. If you raise the limit a lot, re-check these thresholds against the heap printed in the log.
-- Note that `f1OnMessage()` copies each frame into a `String`, which briefly doubles its RAM use. If crashes return, that copy is the next place to optimise.
+In `SecuredEsp8266TcpClient`, add the marked line inside `setInsecure()`:
+
+```cpp
+void setInsecure() {
+  this->client.setInsecure();
+  this->client.setBufferSizes(2048, 1024);   // <-- added: RX 2048 B, TX 1024 B
+}
+```
+
+| Item | Value |
+|------|-------|
+| Library version patched | ArduinoWebsockets 0.5.4 |
+| Stock behaviour | No `setBufferSizes()` call, BearSSL default buffers (large RX) |
+| Patched value | RX 2048 bytes, TX 1024 bytes |
+| Other files | None. `websockets_client.cpp` differs from stock only by trailing whitespace |
+
+You can verify your install against a clean copy at any time:
+
+```bash
+git clone https://github.com/gilmaimon/ArduinoWebsockets /tmp/aws
+diff -ru -x .DS_Store /tmp/aws/src ~/Documents/Arduino/libraries/ArduinoWebsockets/src
+```
+
+The only meaningful difference should be the one added line above.
+
+Notes:
+- This sets TLS buffer sizes, not a hard WebSocket message limit. Large JSON messages arrive across several TLS records and are reassembled by the library, so a small buffer limits memory use, not message length.
+- The patch only takes effect because the sketch connects without a fingerprint or certificates, which makes the library call `setInsecure()`. If you later add certificate pinning, set the buffer sizes in that code path too.
+- The sketch's own HTTPS clients use matching sizes (`setBufferSizes(2048, 1024)` for Jolpica, `(1024, 512)` for the F1 negotiate call).
+- Small receive buffers rely on the server's TLS records fitting in them. This works with F1's servers today, but if the socket suddenly fails to connect after a server-side change, try raising the RX value (for example 4096) and re-check free heap in the Serial log.
+- The firmware also keeps frames small: it subscribes to `SessionStatus` + `SessionInfo` before lights-out and to `TopThree` only afterwards, and `processF1TopThree()` scans the text instead of parsing it as JSON.
+- `connectIntegratedF1()` refuses to open the socket if free heap is under 18 kB or the largest free block is under 10 kB.
+- `f1OnMessage()` copies each frame into a `String`, which briefly doubles its RAM use. If crashes return, that copy is the next place to optimise.
 
 ### NodeMCU sketch settings
 
@@ -550,7 +573,7 @@ The schedule hasn't loaded. Check the Serial log for Jolpica HTTP codes. Schedul
 Heap/TLS pressure. The firmware already uses a fresh client per request and small buffers. Make sure the F1 socket is closed outside race windows, and check `ESP.getFreeHeap()` in the log.
 
 **Crash/reset right after the F1 socket connects or when a large frame arrives**
-The WebSocket library's message-size limit is probably back at its stock value (for example after updating or reinstalling the library). Re-apply the edit described in [Required library patch](#required-library-patch-websocket-message-size-esp8266-memory), and check the heap and frame sizes in the Serial log.
+The WebSocket library's TLS buffer edit is probably missing (for example after updating or reinstalling the library, which restores the large default buffers). Re-apply the edit described in [Required library patch](#required-library-patch-reduce-the-tls-buffers-esp8266-memory), and check the heap and frame sizes in the Serial log.
 
 **F1 socket won't connect**
 It only opens inside the race window (T-6h onward) and only with enough free heap. Look for `WSS connect deferred`, `AWSALBCORS cookie missing` or negotiate HTTP errors in the log. The F1 endpoint is unofficial and can change.
@@ -585,7 +608,7 @@ Open `/test/reset`. For devices tested with older firmware that wrote a syntheti
 
 - [ ] Wi-Fi credentials and static-IP block set for your network (2.4 GHz)
 - [ ] ArduinoJson **v7** installed; sketch compiles for NodeMCU
-- [ ] ArduinoWebsockets message-size patch applied (see Setup) and re-checked after any library update
+- [ ] ArduinoWebsockets TLS buffer patch applied (see Setup) and re-checked after any library update
 - [ ] Nano sketch flashed with the correct `NUM_LEDS`
 - [ ] Wiring checked, with all grounds common and the Nano powered over USB
 - [ ] 5 V PSU ≥ 4 A, 330 Ω data resistor and 1000 µF capacitor fitted
