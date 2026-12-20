@@ -5,6 +5,12 @@ An ambient IoT display that tracks live Formula 1 race leadership using a WS2812
 During a race, the strip glows in the leading constructor's team colour. Leadership changes trigger smooth fade transitions. The race finish plays a checkered wipe animation, and the Abu Dhabi season finale confirms the WDC constructor champion with a gold celebration sequence.
 
 ---
+## Live simulator
+
+[![F1 lighting simulator preview](docs/preview.gif)](https://muskansinhapi.github.io/F1-race-reactive-lighting/)
+
+**[▶ Open the interactive simulator](https://muskansinhapi.github.io/F1-race-reactive-lighting/)**
+Run a race weekend or the season finale and watch the LED strip and TFT respond.
 
 ## System Architecture
 
