@@ -10,7 +10,7 @@ During a race, the strip glows in the leading constructor's team colour. Leaders
 [![F1 lighting simulator preview](docs/preview.gif)](https://muskansinhapi.github.io/F1-race-reactive-lighting/)
 
 **[▶ Open the interactive simulator](https://muskansinhapi.github.io/F1-race-reactive-lighting/)**
-Run a race weekend or the season finale and watch the LED strip and TFT respond.
+<br> Run a race weekend or the season finale and watch the LED strip and TFT respond.
 
 ## System Architecture
 
