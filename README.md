@@ -105,7 +105,7 @@ During a race the strip glows in the P1 constructor's colour and pulses. Leaders
     </td>
   </tr>
 </table>
---
+---
 
 ## System architecture
 
