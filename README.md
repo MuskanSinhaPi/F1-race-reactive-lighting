@@ -521,7 +521,6 @@ Change the static IP block to match your network, and change `IST_OFFSET_SEC` if
 
 ### Flash order
 
-0. Put `wiring-schematic.svg` in the repo at `docs/wiring-schematic.svg` so the README image resolves.
 1. Flash the Nano sketch (USB), then power it over USB.
 2. Flash the NodeMCU sketch with the button **not** pressed.
 3. Power the LED strip from the 5 V PSU with grounds common.
