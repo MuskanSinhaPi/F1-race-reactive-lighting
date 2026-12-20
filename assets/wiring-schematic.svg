@@ -1,0 +1,209 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1000 680" width="1000" height="680" font-family="Helvetica, Arial, sans-serif" xmlns:c2pa="http://c2pa.org/manifest">
+  <title>F1 Live Leader Display - wiring schematic</title>
+  <defs>
+    <pattern id="grid" width="20" height="20" patternUnits="userSpaceOnUse">
+      <path d="M20 0H0V20" fill="none" stroke="#e6e6de" stroke-width="1"/>
+    </pattern>
+    <g id="gnd">
+      <line x1="-10" y1="0" x2="10" y2="0" stroke="#222" stroke-width="2.5"/>
+      <line x1="-6" y1="5" x2="6" y2="5" stroke="#222" stroke-width="2.5"/>
+      <line x1="-2" y1="10" x2="2" y2="10" stroke="#222" stroke-width="2.5"/>
+    </g>
+  </defs>
+
+  <rect width="1000" height="680" fill="#fafaf5"/>
+  <rect width="1000" height="680" fill="url(#grid)"/>
+
+  <text x="30" y="34" font-size="20" font-weight="700" fill="#222">F1 Live Leader Display: wiring schematic</text>
+  <text x="30" y="54" font-size="12" fill="#555">NodeMCU ESP8266 + ST7735 TFT + Arduino Nano + WS2812B strip (all GND symbols/wires are one common net)</text>
+
+  <!-- ================= WIRES (drawn first, under components) ================= -->
+  <g fill="none" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round">
+
+    <!-- 3V3 bus -->
+    <path d="M280 120 H170" stroke="#e8590c"/>
+    <path d="M225 120 V295" stroke="#e8590c"/>
+    <path d="M225 195 H170" stroke="#e8590c"/>
+    <path d="M225 295 H170" stroke="#e8590c"/>
+
+    <!-- GND NodeMCU -> TFT (hops over 3V3 bus) -->
+    <path d="M280 145 H235 a10 10 0 0 0 -20 0 H170" stroke="#222"/>
+    <!-- CS -->
+    <path d="M280 170 H235 a10 10 0 0 0 -20 0 H170" stroke="#1971c2"/>
+    <!-- DC -->
+    <path d="M280 220 H235 a10 10 0 0 0 -20 0 H170" stroke="#2f9e44"/>
+    <!-- MOSI -->
+    <path d="M280 245 H235 a10 10 0 0 0 -20 0 H170" stroke="#f08c00"/>
+    <!-- SCK -->
+    <path d="M280 270 H235 a10 10 0 0 0 -20 0 H170" stroke="#7048e8"/>
+
+    <!-- Serial NodeMCU D8 -> 1k -> Nano RX -->
+    <path d="M440 170 H480" stroke="#c2255c"/>
+    <path d="M540 170 H560" stroke="#c2255c"/>
+
+    <!-- Nano D6 -> 330R -> strip DIN -->
+    <path d="M700 220 H740" stroke="#0ca678"/>
+    <path d="M800 220 H860" stroke="#0ca678"/>
+
+    <!-- Common ground: NodeMCU GND - Nano GND -->
+    <path d="M440 330 H560" stroke="#222"/>
+    <!-- ... down to PSU ground rail (hop over 5V wire) -->
+    <path d="M500 330 V460 H770 a10 10 0 0 1 20 0 H830" stroke="#222"/>
+    <!-- PSU GND -> strip GND -->
+    <path d="M830 500 V320 H860" stroke="#222"/>
+
+    <!-- PSU +5V -> strip +5V -->
+    <path d="M780 500 V270 H860" stroke="#e03131"/>
+
+    <!-- Button -->
+    <path d="M360 400 V470" stroke="#868e96"/>
+    <path d="M360 510 V538" stroke="#222"/>
+  </g>
+
+  <!-- ================= TFT ================= -->
+  <rect x="30" y="80" width="140" height="240" rx="6" fill="#8f1d1d" stroke="#5c1010" stroke-width="2"/>
+  <text x="100" y="98" text-anchor="middle" font-size="12" font-weight="700" fill="#fff">1.8" TFT ST7735</text>
+  <text x="100" y="112" text-anchor="middle" font-size="10" fill="#f3c5c5">128x160, SPI</text>
+  <g font-size="11" fill="#fff" text-anchor="end">
+    <text x="160" y="124">VCC</text>
+    <text x="160" y="149">GND</text>
+    <text x="160" y="174">CS</text>
+    <text x="160" y="199">RESET</text>
+    <text x="160" y="224">A0 / DC</text>
+    <text x="160" y="249">SDA (MOSI)</text>
+    <text x="160" y="274">SCK</text>
+    <text x="160" y="299">LED</text>
+  </g>
+
+  <!-- ================= NodeMCU ================= -->
+  <rect x="280" y="80" width="160" height="320" rx="6" fill="#1c1f26" stroke="#000" stroke-width="2"/>
+  <text x="360" y="98" text-anchor="middle" font-size="13" font-weight="700" fill="#fff">NodeMCU ESP8266</text>
+  <g font-size="11" fill="#e9ecef">
+    <text x="290" y="124">3V3</text>
+    <text x="290" y="149">GND</text>
+    <text x="290" y="174">D2 (GPIO4)</text>
+    <text x="290" y="224">D1 (GPIO5)</text>
+    <text x="290" y="249">D7 (GPIO13)</text>
+    <text x="290" y="274">D5 (GPIO14)</text>
+  </g>
+  <g font-size="11" fill="#e9ecef" text-anchor="end">
+    <text x="430" y="174">D8 TX</text>
+    <text x="430" y="334">GND</text>
+  </g>
+  <text x="360" y="386" text-anchor="middle" font-size="11" fill="#e9ecef">D3 (GPIO0)</text>
+  <!-- USB -->
+  <rect x="345" y="62" width="30" height="18" rx="2" fill="#adb5bd" stroke="#495057"/>
+  <text x="382" y="75" font-size="10" fill="#495057">micro-USB 5 V</text>
+
+  <!-- ================= Nano ================= -->
+  <rect x="560" y="120" width="140" height="260" rx="6" fill="#1a4f9c" stroke="#0b2a57" stroke-width="2"/>
+  <text x="630" y="142" text-anchor="middle" font-size="13" font-weight="700" fill="#fff">Arduino Nano</text>
+  <g font-size="11" fill="#fff">
+    <text x="570" y="174">RX (D8)*</text>
+    <text x="570" y="334">GND</text>
+  </g>
+  <text x="690" y="224" text-anchor="end" font-size="11" fill="#fff">D6</text>
+  <rect x="615" y="380" width="30" height="16" rx="2" fill="#adb5bd" stroke="#495057"/>
+  <text x="630" y="412" text-anchor="middle" font-size="10" fill="#495057">mini-USB 5 V (separate power)</text>
+
+  <!-- ================= Resistors ================= -->
+  <g>
+    <rect x="480" y="162" width="60" height="16" rx="3" fill="#f1d9a8" stroke="#8a6d3b" stroke-width="2"/>
+    <text x="510" y="154" text-anchor="middle" font-size="11" fill="#444">1 kΩ</text>
+    <rect x="740" y="212" width="60" height="16" rx="3" fill="#f1d9a8" stroke="#8a6d3b" stroke-width="2"/>
+    <text x="770" y="204" text-anchor="middle" font-size="11" fill="#444">330 Ω</text>
+  </g>
+
+  <!-- ================= LED strip ================= -->
+  <rect x="860" y="170" width="110" height="180" rx="6" fill="#2b2b2b" stroke="#000" stroke-width="2"/>
+  <text x="915" y="190" text-anchor="middle" font-size="12" font-weight="700" fill="#fff">WS2812B</text>
+  <text x="915" y="204" text-anchor="middle" font-size="10" fill="#ccc">LED strip, 5 V</text>
+  <g font-size="11" fill="#fff">
+    <text x="868" y="224">DIN</text>
+    <text x="868" y="274">+5 V</text>
+    <text x="868" y="324">GND</text>
+  </g>
+  <g>
+    <rect x="930" y="215" width="10" height="10" fill="#e03131"/>
+    <rect x="930" y="235" width="10" height="10" fill="#2f9e44"/>
+    <rect x="930" y="255" width="10" height="10" fill="#1971c2"/>
+    <rect x="930" y="275" width="10" height="10" fill="#f08c00"/>
+    <rect x="930" y="295" width="10" height="10" fill="#7048e8"/>
+  </g>
+
+  <!-- ================= PSU ================= -->
+  <rect x="740" y="500" width="140" height="70" rx="6" fill="#868e96" stroke="#343a40" stroke-width="2"/>
+  <text x="810" y="545" text-anchor="middle" font-size="12" font-weight="700" fill="#fff">5 V PSU, 4 A or more</text>
+  <text x="780" y="518" text-anchor="middle" font-size="11" fill="#fff">+5V</text>
+  <text x="830" y="518" text-anchor="middle" font-size="11" fill="#fff">GND</text>
+
+  <!-- Capacitor across strip power -->
+  <g fill="none" stroke-width="2.5" stroke-linecap="round">
+    <path d="M780 420 H799" stroke="#e03131"/>
+    <path d="M811 420 H830" stroke="#222"/>
+    <line x1="799" y1="406" x2="799" y2="434" stroke="#222"/>
+    <path d="M811 406 Q806 420 811 434" stroke="#222"/>
+  </g>
+  <text x="805" y="398" text-anchor="middle" font-size="11" fill="#444">1000 µF</text>
+  <text x="790" y="415" text-anchor="end" font-size="11" fill="#e03131">+</text>
+
+  <!-- ================= Button ================= -->
+  <circle cx="360" cy="470" r="4" fill="#fff" stroke="#222" stroke-width="2"/>
+  <circle cx="360" cy="510" r="4" fill="#fff" stroke="#222" stroke-width="2"/>
+  <line x1="360" y1="470" x2="376" y2="490" stroke="#222" stroke-width="2.5" stroke-linecap="round"/>
+  <text x="392" y="494" font-size="11" fill="#444">Push button (INPUT_PULLUP)</text>
+  <use href="#gnd" x="360" y="538"/>
+
+  <!-- ================= Junction dots ================= -->
+  <g fill="#222">
+    <circle cx="225" cy="120" r="4" fill="#e8590c"/>
+    <circle cx="225" cy="195" r="4" fill="#e8590c"/>
+    <circle cx="225" cy="295" r="4" fill="#e8590c"/>
+    <circle cx="500" cy="330" r="4"/>
+    <circle cx="830" cy="460" r="4"/>
+    <circle cx="780" cy="420" r="4" fill="#e03131"/>
+    <circle cx="830" cy="420" r="4"/>
+  </g>
+
+  <!-- ================= Pin pads ================= -->
+  <g fill="#e0b030" stroke="#8a6d00" stroke-width="1">
+    <!-- TFT -->
+    <circle cx="170" cy="120" r="4"/><circle cx="170" cy="145" r="4"/><circle cx="170" cy="170" r="4"/><circle cx="170" cy="195" r="4"/>
+    <circle cx="170" cy="220" r="4"/><circle cx="170" cy="245" r="4"/><circle cx="170" cy="270" r="4"/><circle cx="170" cy="295" r="4"/>
+    <!-- NodeMCU -->
+    <circle cx="280" cy="120" r="4"/><circle cx="280" cy="145" r="4"/><circle cx="280" cy="170" r="4"/><circle cx="280" cy="220" r="4"/>
+    <circle cx="280" cy="245" r="4"/><circle cx="280" cy="270" r="4"/>
+    <circle cx="440" cy="170" r="4"/><circle cx="440" cy="330" r="4"/><circle cx="360" cy="400" r="4"/>
+    <!-- Nano -->
+    <circle cx="560" cy="170" r="4"/><circle cx="560" cy="330" r="4"/><circle cx="700" cy="220" r="4"/>
+    <!-- Strip -->
+    <circle cx="860" cy="220" r="4"/><circle cx="860" cy="270" r="4"/><circle cx="860" cy="320" r="4"/>
+  </g>
+
+  <!-- ================= Notes ================= -->
+  <rect x="30" y="590" width="700" height="80" rx="6" fill="#fff" stroke="#ced4da"/>
+  <g font-size="11" fill="#333">
+    <text x="42" y="608" font-weight="700">Notes</text>
+    <text x="42" y="624">* Nano RX pin is whichever pin the Nano sketch's serial input uses (D8 in the original build). Link is one-way, 9600 baud.</text>
+    <text x="42" y="639">TFT RESET is tied to 3V3 (firmware uses TFT_RST = -1). TFT SPI uses the NodeMCU hardware SPI pins D5 / D7.</text>
+    <text x="42" y="654">Boot pins: D3 (GPIO0) must be HIGH and D8 (GPIO15) must be LOW at power-on: do not hold the button or drive D8 HIGH from the Nano.</text>
+    <text x="42" y="668">Power the Nano and NodeMCU over USB. Do not feed the Nano VIN from the LED PSU; only the strip is powered from the 5 V supply.</text>
+  </g>
+
+  <!-- Legend -->
+  <g font-size="10" fill="#333">
+    
+  </g>
+  <g transform="translate(30,440)" font-size="10" fill="#333">
+    <text x="0" y="0" font-weight="700">Wire colours</text>
+    <line x1="0" y1="12" x2="18" y2="12" stroke="#e8590c" stroke-width="3"/><text x="24" y="15">3V3</text>
+    <line x1="0" y1="27" x2="18" y2="27" stroke="#e03131" stroke-width="3"/><text x="24" y="30">+5 V</text>
+    <line x1="0" y1="42" x2="18" y2="42" stroke="#222" stroke-width="3"/><text x="24" y="45">GND</text>
+    <line x1="70" y1="12" x2="88" y2="12" stroke="#1971c2" stroke-width="3"/><text x="94" y="15">TFT CS</text>
+    <line x1="70" y1="27" x2="88" y2="27" stroke="#2f9e44" stroke-width="3"/><text x="94" y="30">TFT DC</text>
+    <line x1="70" y1="42" x2="88" y2="42" stroke="#f08c00" stroke-width="3"/><text x="94" y="45">TFT MOSI</text>
+    <line x1="150" y1="12" x2="168" y2="12" stroke="#7048e8" stroke-width="3"/><text x="174" y="15">TFT SCK</text>
+    <line x1="150" y1="27" x2="168" y2="27" stroke="#c2255c" stroke-width="3"/><text x="174" y="30">Serial to Nano</text>
+    <line x1="150" y1="42" x2="168" y2="42" stroke="#0ca678" stroke-width="3"/><text x="174" y="45">LED data</text>
+  </g>
+<metadata><c2pa:manifest>AAAWgmp1bWIAAAAeanVtZGMycGEAEQAQgAAAqgA4m3EDYzJwYQAAABZcanVtYgAAAEdqdW1kYzJtYQARABCAAACqADibcQN1cm46YzJwYToyNDc2NjkxNi0zODlmLTQyMzItYWU4OC05NjRhMjY0NTA2YzgAAAADl2p1bWIAAAApanVtZGMyYXMAEQAQgAAAqgA4m3EDYzJwYS5hc3NlcnRpb25zAAAAALxqdW1iAAAARGp1bWRjYm9yABEAEIAAAKoAOJtxE2MycGEuaW5ncmVkaWVudC52MwAAAAAYYzJzaBuaP5jAQFqNyfAIYu9+BoEAAABwY2JvcqNpZGM6Zm9ybWF0bWltYWdlL3N2Zyt4bWxqaW5zdGFuY2VJRHgseG1wOmlpZDpiZWI5N2UwMy0wZDBlLTRmMDktYTk2Yy0yODQ4ZDQ1ZmUwOGNscmVsYXRpb25zaGlwaHBhcmVudE9mAAAB4mp1bWIAAABBanVtZGNib3IAEQAQgAAAqgA4m3ETYzJwYS5hY3Rpb25zLnYyAAAAABhjMnNobyngbqqQR3Rk/TRhtCdSmwAAAZljYm9yomdhY3Rpb25zgqJmYWN0aW9ua2MycGEub3BlbmVkanBhcmFtZXRlcnOha2luZ3JlZGllbnRzgaJjdXJseC1zZWxmI2p1bWJmPWMycGEuYXNzZXJ0aW9ucy9jMnBhLmluZ3JlZGllbnQudjNkaGFzaFggYJnZDuk0MjWB8smyVVLLKI3PCU+6IARznZ0x6nUdU3akZmFjdGlvbngdY29tLmFudGhyb3BpYy5jbGF1ZGUucHJvdmlkZWRqcGFyYW1ldGVyc6F4H2NvbS5hbnRocm9waWMub3JpZ2luLWNvbmZpZGVuY2VndW5rbm93bmtkZXNjcmlwdGlvbnhmQ2xhdWRlIHByb3ZpZGVkIHRoaXMgZmlsZSBhdCB0aGUgcmVxdWVzdCBvZiBhIHVzZXIgYW5kIG1heSBoYXZlIGNyZWF0ZWQgb3IgbW9kaWZpZWQgdGhlIGZpbGUgY29udGVudHMubXNvZnR3YXJlQWdlbnShZG5hbWVmQ2xhdWRlcmFsbEFjdGlvbnNJbmNsdWRlZPUAAADIanVtYgAAAEBqdW1kY2JvcgARABCAAACqADibcRNjMnBhLmhhc2guZGF0YQAAAAAYYzJzaM6ABorn4i5XxUUDdGcxXbEAAACAY2JvcqVjYWxnZnNoYTI1NmNwYWRMAAAAAAAAAAAAAAAAZGhhc2hYIDJtjliLLOAzdOr6OcX3cJpliQnMA80iWr7srlwCpenJZG5hbWVuanVtYmYgbWFuaWZlc3RqZXhjbHVzaW9uc4GiZXN0YXJ0GSvhZmxlbmd0aBkeBAAAAj5qdW1iAAAAJ2p1bWRjMmNsABEAEIAAAKoAOJtxA2MycGEuY2xhaW0udjIAAAACD2Nib3KlY2FsZ2ZzaGEyNTZpc2lnbmF0dXJleE1zZWxmI2p1bWJmPS9jMnBhL3VybjpjMnBhOjI0NzY2OTE2LTM4OWYtNDIzMi1hZTg4LTk2NGEyNjQ1MDZjOC9jMnBhLnNpZ25hdHVyZWppbnN0YW5jZUlEeCx4bXA6aWlkOjJhNDRiNzAyLWQyZTctNGU1ZC1iY2JhLTNkZWJkODNmOWIxY3JjcmVhdGVkX2Fzc2VydGlvbnODomN1cmx4LXNlbGYjanVtYmY9YzJwYS5hc3NlcnRpb25zL2MycGEuaW5ncmVkaWVudC52M2RoYXNoWCBgmdkO6TQyNYHyybJVUssojc8JT7ogBHOdnTHqdR1TdqJjdXJseCpzZWxmI2p1bWJmPWMycGEuYXNzZXJ0aW9ucy9jMnBhLmFjdGlvbnMudjJkaGFzaFgg2RLMZwiBVzaWFaiSlheBJZ0fwTedobWhbbS+qu4Qz0miY3VybHgpc2VsZiNqdW1iZj1jMnBhLmFzc2VydGlvbnMvYzJwYS5oYXNoLmRhdGFkaGFzaFgggEdxrmCAiQViWGGDyoEbdCStDfR2g5aRGrLBbn3iDqx0Y2xhaW1fZ2VuZXJhdG9yX2luZm+jZG5hbWVvQW50aHJvcGljIEZpbGVzZ3ZlcnNpb25lMS4wLjBrc3BlY1ZlcnNpb25lMi40LjAAABA4anVtYgAAAChqdW1kYzJjcwARABCAAACqADibcQNjMnBhLnNpZ25hdHVyZQAAABAIY2JvctKEWQISogEmGCFZAgowggIGMIIBjaADAgECAhRA5aAK7sI50L64g/oGQgU9Z1UTADAKBggqhkjOPQQDAzBJMRcwFQYDVQQKEw5BbnRocm9waWMsIFBCQzEuMCwGA1UEAxMlQW50aHJvcGljIENvbnRlbnQgQ3JlZGVudGlhbHMgUm9vdCBDQTAeFw0yNjA4MDcxODQzNTZaFw0yODA4MDYxOTQzNTZaMEQxFzAVBgNVBAoTDkFudGhyb3BpYywgUEJDMSkwJwYDVQQDEyBBbnRocm9waWMgQ2xhdWRlIENvbnRlbnQgU2lnbmluZzBZMBMGByqGSM49AgEGCCqGSM49AwEHA0IABJh6CmvLUBgFFNU0vUKlOVtE6djd17L5SuwX0LemFisBM3dkd/3cyjxFA3Qo5S46fX0/ihY0VZ7mfb9KF703t5OjWDBWMA4GA1UdDwEB/wQEAwIHgDAVBgNVHSUEDjAMBgorBgEEAYPoXgIBMAwGA1UdEwEB/wQCMAAwHwYDVR0jBBgwFoAUzlHiBIFOZFsj+OPEz5o+nMHXXMIwCgYIKoZIzj0EAwMDZwAwZAIwMXMdFJ4BetLLVY7ORuE9noqbbAZOZn/aArXyTwFAZfKrPzxF2vPoJNf1+UCdg1XGAjBwX1zd9WGqYkqmL5SFqw1QySjr1zJfpJM9+1rdDwSPLMOPOjKuiXjoU/pUUeG9RwmhY3BhZFkNngAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAPZYQKsMFd74Ju0P3F7TwYc1PdPDBE0HcFNQyq86AUxzDvT1qPX9WSrGQNDmrkObOdLL1LcwzwIgQUhZn3K5vgV4wiM=</c2pa:manifest></metadata></svg>
