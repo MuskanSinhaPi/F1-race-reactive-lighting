@@ -100,7 +100,7 @@ During a race the strip glows in the P1 constructor's colour and pulses. Leaders
       <sub><b>▶ Lights Out</b></sub>
     </td>
     <td align="center" width="33%">
-      <a href="https://youtube.com/shorts/UO1iK05NXCc?si=AHJvVZv1D6bTppsH"><img src="https://youtube.com/shorts/UO1iK05NXCc?si=AHJvVZv1D6bTppsH" alt="WDC celebration" width="100%"></a><br>
+      <a href="https://youtube.com/shorts/UO1iK05NXCc"><img src="https://img.youtube.com/vi/UO1iK05NXCc/hqdefault.jpg" alt="WDC celebration" width="100%"></a><br>
       <sub><b>▶ WDC celebration</b></sub>
     </td>
   </tr>
