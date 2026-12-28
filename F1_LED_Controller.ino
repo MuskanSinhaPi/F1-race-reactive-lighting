@@ -1,24 +1,22 @@
 // ============================================================
-//  F1 NodeMCU — PRODUCTION (patched)
+//  F1 NodeMCU — standalone race controller
 //
-//  Push format from Pi:
-//    GET /update?team=X&status=Y
-//                [&gp=Z]
-//                [&wdc_team=A&wdc_status=projected|confirmed]
+//  Data ownership:
+//    SignalR: Race/Started and live TopThree leader
+//    Jolpica: schedule, results, season standings
+//    EEPROM: last winner, current mode, WDC team, lifecycle markers
 //
 //  Display modes:
-//    LIVE    — last race P1 colour (Jolpica on boot, live push during race)
-//              idle/delay/cancel/postponed/scheduled = lastRaceTeamID colour
-//    DISPLAY — WDC driver's constructor (defending champion)
-//              label: "DEFENDING WDC" normally, "WDC CHAMPION" when confirmed
-//              status: "DEFENDING" normally, "CHAMPIONS!" when confirmed
+//    LIVE    — last race P1 colour at rest; live leader during a race
+//    DISPLAY — defending Constructors' Champion
+//              label: "DEFENDING WCC" normally, "WCC CHAMPION" when confirmed
 //    Team    — fixed team colour, no live updates
 //
 //  Final race flow:
 //    1. Race finishes → checkered animation with RACE WINNER colour
-//    2. Main screen, status = "WDC:[team]?" (projection from Pi)
-//    3. Pi polls Jolpica every 2 min → status cycles "WDC PENDING"
-//    4. WDC confirmed push → gold season end screen (WDC driver's team)
+//    2. Main screen shows WDC PENDING while Jolpica standings settle
+//    3. Two matching Jolpica standings polls confirm the champion
+//    4. Gold season-end screen uses the Constructors' Champion
 //    5. EEPROM updated, display mode shows WDC team going forward
 //    6. Season end screen persists 12h, button dismisses
 //
@@ -37,17 +35,11 @@
 //    3. drawMainScreen() then applyMode() — correct colour on boot
 //       without needing button press
 //
-//  PATCH (this revision):
+//  Historical fixes retained in this revision:
 //    4. Jolpica filter documents use ArduinoJson v7 dynamic JsonDocument
 //       storage; the filters are deliberately limited to only the fields
 //       consumed by each request to keep heap usage low.
-//    5. Race-finish detection (animation, WDC pending flow) previously
-//       depended 100% on a live push from the Pi. If the Pi never sent
-//       "status=finished" (crash, WiFi drop, etc.), nothing downstream
-//       ever fired — regardless of what Jolpica knew. Added
-//       checkRaceFinishViaJolpica(), polled autonomously from loop()
-//       during the post-race window, as a Pi-independent fallback that
-//       triggers the same handleRaceFinished()/animation path.
+//    5. Results and WDC confirmation are autonomous via Jolpica.
 //    6. BOOT "NO RACE TODAY" BUG (this patch):
 //       On a normal boot (PATH C) landing well outside the 12h
 //       raceFinishedRecently() window but BEFORE the next race has
@@ -71,11 +63,7 @@
 //       regardless of how long ago the race actually finished — that is
 //       a distinct concept from the 12h animation-replay eligibility
 //       window, which is untouched. This state is naturally superseded
-//       the moment the next race is confirmed live (Pi "live"/"scheduled"
-//       push, direct F1 WebSocket leader, or fetchNextRaceFromJolpica()
-//       discovering the immediate-next round has already started — the
-//       last of which now also explicitly clears raceFinished, since
-//       previously nothing did).
+//       when Jolpica discovers that the immediate-next round has started.
 // ============================================================
 
 #include <ESP8266WiFi.h>
@@ -90,7 +78,6 @@
 #include <Adafruit_GFX.h>
 #include <Adafruit_ST7735.h>
 #include <SPI.h>
-
 using namespace websockets;
 
 #define TFT_CS   D2
@@ -116,6 +103,21 @@ const unsigned long ntpResync    = 1800000;
 // PATCH: autonomous Jolpica fallback timing
 unsigned long lastJolpicaPoll        = 0;
 const unsigned long jolpicaPollInterval = 120000; // 2 min while a race is live
+// Championship confirmation is a separate, tiny endpoint.  Once the final
+// result exists, waiting two full race-result polling periods made the UI
+// look stuck; use two independent confirmations fifteen seconds apart.
+unsigned long lastWccConfirmationPoll = 0;
+const unsigned long wccConfirmationPollInterval = 15000;
+unsigned long lastOffSeasonDetailsFetch = 0;
+const unsigned long offSeasonDetailsInterval = 21600000UL; // 6h
+// Keep optional off-season HTTPS calls out of boot and championship-confirm
+// paths.  A single request is run only after the UI is established.
+bool offSeasonPodiumPending = false;
+bool offSeasonSchedulePending = false;
+bool bootWaitingForJolpica = false;
+unsigned long offSeasonDetailsNotBefore = 0;
+bool wdcDriverFetchPending = false;
+unsigned long wdcDriverFetchNotBefore = 0;
 const unsigned long JOLPICA_FINISH_WINDOW_SEC = 43200; // 12h after race start
 int lastKnownFinishedRound = -1;
 
@@ -140,18 +142,15 @@ volatile bool jolpicaBusy = false;
 // survives multiple reboots within the window, not just RAM-lived per-boot).
 const unsigned long ANIM_REPLAY_WINDOW_SEC = 43200; // 12 hours
 bool bootFinishAnimEligible = false;
+bool raceFinishAnimationActive = false;
+uint8_t raceFinishAnimationStep = 0;
+unsigned long raceFinishAnimationChangedAt = 0;
+unsigned long raceFinishAnimationStartedAt = 0;
+int raceFinishAnimationTeamID = 7;
 
-// PATCH: handles a WDC-confirmed push arriving before raceFinished is true
-// — either because it's bundled in the SAME push as status=finished (which
-// was being processed in the wrong order: celebration before the checkered
-// flag), or because it genuinely arrives out of order on the network. The
-// confirmation is captured here and only acted on once handleRaceFinished()
-// actually runs, guaranteeing checkered-flag-then-gold-screen ordering
-// either way, instead of silently dropping an early confirmation.
-bool wdcConfirmationPending = false;
-int pendingConfirmedTeamID = 0;
 int pendingJolpicaWDC = 0;
 int pendingJolpicaWDCPolls = 0;
+bool wdcValidationDoneThisBoot = false;
 
 // PATCH: one-shot (with retry) refetch of the next race once the previous
 // one is fully wrapped up (phase 4), so raceStartEpoch/raceName/currentRound
@@ -160,46 +159,6 @@ bool nextRaceRefetched = false;
 unsigned long lastNextRaceRefetchAttempt = 0;
 const unsigned long nextRaceRefetchRetryInterval = 300000; // retry every 5 min until it succeeds
 time_t raceFinishedAtEpoch = 0; // PATCH: independent of raceStartEpoch — see handleRaceFinished()
-
-// ============================================================
-//  LOCAL HARDWARE TEST MODE
-// ============================================================
-// These tests are transient by default: they exercise the real Nano/TFT/LED
-// paths without changing EEPROM or the real race schedule.  /test/finish?persist=1
-// is the explicit opt-in for exercising the real persistent finish path.
-bool testModeActive = false;
-bool testSnapshotValid = false;
-// True only while /test/session is feeding synthetic SignalR frames.
-bool testSignalRSimulation = false;
-// EEPROM values captured before the first transient test operation.
-uint8_t testSavedLastRaceEEPROM = 0;
-uint8_t testSavedLastRaceRoundEEPROM = 0;
-time_t testSavedLastRaceTimeEEPROM = 0;
-bool testEEPROMSnapshotValid = false;
-bool testRaceIsLive = false;
-bool testRaceFinished = false;
-bool testRaceSunday = false;
-bool testRaceCancelled = false;
-bool testLightsOutTriggered = false;
-int testCurrentTeamID = 7;
-int testLastRaceTeamID = 7;
-char testCurrentRaceName[64] = "";
-time_t testCurrentRaceStartEpoch = 0;
-time_t testRaceStartEpoch = 0;
-char testRaceName[64] = "";
-int testCurrentRound = -1;
-int testScheduledRound = -1;
-bool testSeasonScreenActive = false;
-
-void testSaveState();
-void testRestoreState();
-void testResetToProductionState();
-void testEnterLive(int teamID);
-void testFinishTransient(int teamID);
-void testLightsOut();
-void testWDCProjected(int teamID);
-void testWDCConfirmed(int teamID);
-void sendTestResponse(WiFiClient &client, int code, const String &body, const char* contentType = "text/plain");
 
 #define TEAM_FERRARI       1
 #define TEAM_ALPINE        2
@@ -241,82 +200,20 @@ void sendTestResponse(WiFiClient &client, int code, const String &body, const ch
 #define EEPROM_SEASON_TIME    28
 #define EEPROM_INIT_FLAG      32
 #define EEPROM_FINISH_ANIM_ROUND 33  // legacy slot; no longer used to gate animation replay
+#define EEPROM_CHAMPION_SCHEMA 33    // reuses legacy slot for one-time WCC migration
 #define EEPROM_TOTAL_ROUNDS      34  // PATCH: persist season length across power cycles
 #define EEPROM_MAGIC             0xA5
+#define CHAMPION_SCHEMA_VERSION  0xC3
 #define EEPROM_LAST_RACE_ROUND   35
 #define EEPROM_RACE_STARTED_ROUND 39
-
-#define EEPROM_TEST_STATE       36
-#define EEPROM_TEST_LEADER      37
-#define EEPROM_TEST_MAGIC       0x5A
-
-#define TEST_STATE_NONE         0
-#define TEST_STATE_LIVE         1
-#define TEST_STATE_COMPLETE     2
-
-bool persistentTestModeActive = false;
-bool persistentTestModeLive = false;
-bool persistentTestModeComplete = false;
-int  persistentTestLeaderTeam = TEAM_MCLAREN;
-
-void savePersistentTestState(uint8_t state, int leaderTeam) {
-  EEPROM.write(EEPROM_TEST_STATE, state);
-  EEPROM.write(EEPROM_TEST_LEADER,
-               (leaderTeam >= 1 && leaderTeam <= 11) ? leaderTeam : TEAM_MCLAREN);
-  EEPROM.write(EEPROM_TEST_STATE + 2, EEPROM_TEST_MAGIC);
-  EEPROM.commit();
-
-  persistentTestModeActive = (state != TEST_STATE_NONE);
-  persistentTestModeLive = (state == TEST_STATE_LIVE);
-  persistentTestModeComplete = (state == TEST_STATE_COMPLETE);
-  if (leaderTeam >= 1 && leaderTeam <= 11) persistentTestLeaderTeam = leaderTeam;
-
-  Serial.print("TEST EEPROM: state=");
-  Serial.print(state);
-  Serial.print(" leader=");
-  Serial.println(persistentTestLeaderTeam);
-}
-
-void clearPersistentTestState() {
-  EEPROM.write(EEPROM_TEST_STATE, TEST_STATE_NONE);
-  EEPROM.write(EEPROM_TEST_LEADER, 0);
-  EEPROM.write(EEPROM_TEST_STATE + 2, 0);
-  EEPROM.commit();
-
-  persistentTestModeActive = false;
-  persistentTestModeLive = false;
-  persistentTestModeComplete = false;
-  persistentTestLeaderTeam = TEAM_MCLAREN;
-
-  Serial.println("TEST EEPROM: persistent test state cleared.");
-}
-
-void loadPersistentTestState() {
-  uint8_t magic = EEPROM.read(EEPROM_TEST_STATE + 2);
-  uint8_t state = EEPROM.read(EEPROM_TEST_STATE);
-  uint8_t leader = EEPROM.read(EEPROM_TEST_LEADER);
-
-  if (magic != EEPROM_TEST_MAGIC ||
-      state < TEST_STATE_LIVE || state > TEST_STATE_COMPLETE) {
-    persistentTestModeActive = false;
-    persistentTestModeLive = false;
-    persistentTestModeComplete = false;
-    return;
-  }
-
-  persistentTestModeActive = true;
-  persistentTestModeLive = (state == TEST_STATE_LIVE);
-  persistentTestModeComplete = (state == TEST_STATE_COMPLETE);
-  persistentTestLeaderTeam =
-      (leader >= 1 && leader <= 11) ? leader : TEAM_MCLAREN;
-
-  Serial.print("TEST EEPROM: recovered state=");
-  Serial.print(state);
-  Serial.print(" leader=");
-  Serial.println(persistentTestLeaderTeam);
-}
-
-
+#define EEPROM_RACE_ENDED_ROUND   40
+#define EEPROM_RACE_ENDED_TIME    42
+#define EEPROM_WCC_CONFIRMED_FLAG 46
+#define EEPROM_WCC_CONFIRMED_MAGIC 0x5C
+#define EEPROM_WDC_DRIVER_NAME    48
+#define EEPROM_WDC_DRIVER_NAME_LEN 31
+#define EEPROM_JOLPICA_SEASON      80
+#define EEPROM_LAST_PODIUM_TLA     84
 
 
 #define C_PANEL     0x0841
@@ -343,21 +240,31 @@ const char* teamNames[] = {
   "MERCEDES", "RACING BULLS", "RED BULL", "WILLIAMS"
 };
 
-WiFiServer server(8080);
-
 bool raceFinished       = false;
 bool raceSunday         = false;
 bool raceCancelled      = false;
 bool lightsOutTriggered = false;
+bool lightsOutAnimationActive = false;
+uint8_t lightsOutAnimationStep = 0;
+unsigned long lightsOutAnimationChangedAt = 0;
+const char* lightsOutStatusText = "LIVE";
+uint16_t lightsOutStatusColor = C_GREEN;
 bool lastButtonState    = HIGH;
+bool buttonLatched      = false;
+unsigned long buttonReleasedAt = 0;
 bool nanoReady          = false;
 bool piAvailable        = false;
 bool raceIsLive         = false;
+bool gettingReadyDisplayed = false;
 bool wdcConfirmed       = false;
 int  wdcTeamID          = 0;
 bool seasonScreenActive = false;
 bool raceAnimationPlayedThisBoot   = false;
 bool seasonAnimationPlayedThisBoot = false;
+bool seasonCelebrationActive = false;
+int seasonCelebrationTeamID = 0;
+uint8_t seasonCelebrationStep = 0;
+unsigned long seasonCelebrationChangedAt = 0;
 bool isFinalRound = false;
 bool pendingWDC   = false;
 unsigned long lastDebounce = 0;
@@ -377,6 +284,11 @@ int scheduledRound = -1; // round currently scheduled to start next/current
 char currentRaceName[64] = "";
 time_t currentRaceStartEpoch = 0;
 int currentRaceRound = -1;
+// The start timestamp returned with Jolpica's last completed result.  It is
+// used only to decide whether an OFFLINE recovery is still inside the 12-hour
+// celebration window; never manufacture a fresh "finish now" timestamp for
+// an old result.
+time_t lastCompletedRaceStartEpoch = 0;
 
 char raceName[64]  = "TBC";
 char nextGPMarquee[128] = "NEXT GP: TBC";
@@ -384,18 +296,23 @@ int marqueeX = 160;
 unsigned long lastMarqueeUpdate = 0;
 const unsigned long marqueeInterval = 100;  // scroll speed
 char lastGPName[64] = "";
+char defendingWDCDriver[EEPROM_WDC_DRIVER_NAME_LEN + 1] = "";
 char p1Status[16]  = "LOADING";
+char liveP1Tla[4] = "---";
+char liveP2Tla[4] = "---";
+char liveP3Tla[4] = "---";
+char liveP1Team[16] = "";
+char driverTicker[64] = "";
+int driverTickerX = 8;
+unsigned long lastDriverTickerUpdate = 0;
 double lastDiff    = 999999;
 
 // ============================================================
 //  INTEGRATED F1 LIVE TIMING — DIRECT TO THIS NODEMCU
 // ============================================================
-// The old spare-NodeMCU bridge is no longer required.
-// This NodeMCU connects directly to F1 SignalR and applies the
-// live P1 constructor locally, eliminating the .51 -> .55 LAN hop.
-//
-// Pi /update remains supported as a fallback/control path.
-// Jolpica remains the authoritative race-finish/WDC fallback.
+// This NodeMCU connects directly to F1 SignalR and applies the live P1
+// constructor locally. Jolpica is the authoritative schedule, result, and
+// championship source; no external controller is required.
 // ============================================================
 
 WebsocketsClient f1WebSocket;
@@ -413,12 +330,19 @@ bool f1RaceActive = false;
 String f1CurrentLeader = "";
 String f1SessionType = "";
 bool f1SessionStartedPending = false;
+bool f1StartRequested = false;
+bool f1FinishReported = false;
+bool f1FinishCheckRequested = false;
+bool f1CheckeredRequested = false;
+bool f1RaceEndPending = false;
 // Set after the first authoritative Race/Started event so the current
 // pre-race socket is replaced by a TopThree-only socket.
 bool f1SwitchToTopThreeOnly = false;
 
 unsigned long lastF1Attempt = 0;
-const unsigned long F1_RECONNECT_INTERVAL = 10000;
+// A failed TLS negotiation is synchronous on ESP8266. Retrying every ten
+// seconds caused the observed 1–2 second periodic display/button stalls.
+const unsigned long F1_RECONNECT_INTERVAL = 60000;
 
 bool startIntegratedF1();
 void stopIntegratedF1();
@@ -429,16 +353,23 @@ void f1OnEvent(WebsocketsEvent event, String data);
 void processF1SessionInfo(String data);
 void processF1SessionStatus(String data);
 void processF1TopThree(String data);
+void updateLiveTopThreeTicker(const String &data, int linesPos, int p1Pos);
+void serviceF1RaceTransitions();
 void applyF1Leader(String team);
 void prepareScheduledRaceForWSS();
 static void promoteScheduledRaceIfStarted();
 
 void fetchLastRaceFromJolpica(bool forRebootReplay);
 void fetchNextRaceFromJolpica();
+void fetchFinalPodiumFromJolpica();
+void fetchNextSeasonFirstRace();
+void serviceDeferredJolpicaDetails();
+void presentLoadedMode();
 void fetchSeasonTotal();
 void checkRaceFinishViaJolpica();   // PATCH: new
 void checkWDCViaJolpica();          // PATCH: new
-void finalizeWDCConfirmation(int cid); // PATCH: new
+void finalizeWDCConfirmation(int cid, const char* driverName = nullptr);
+String fetchWDCDriverName();
 bool raceFinishAnimEligible(int round); // PATCH: new
 void checkSeasonRollover(int newCompletedRound); // PATCH: new
 void updateCountdown();             // PATCH: new
@@ -452,11 +383,15 @@ void sendToNano(int cmd);
 bool raceFinishedRecently();
 bool seasonFinishedRecently();
 void triggerRaceFinishAnimation(int teamID);
+void serviceRaceFinishAnimation();
 void triggerSeasonEndCelebration(int champID);
+void serviceSeasonEndCelebration();
 void checkButton();
 void connectWiFi();
 void maintainWiFi();
 void checkLightsOutCountdown();
+void startLightsOutAnimation(const char* statusText, uint16_t statusColor);
+void serviceLightsOutAnimation();
 void drawBootScreen();
 void drawStatusLine(const char* msg, uint16_t color);
 void drawMainScreen();
@@ -467,6 +402,10 @@ void handleRaceFinished(int teamID);
 void handleIncoming();
 void restorePersistentTestState();
 void buildNextGPMarquee();
+int displaySeasonYear();
+void buildLiveTopThreeMarquee();
+void buildDriverTicker();
+void updateDriverTicker();
 void updateNextGPMarquee() ;
 const char* getModeName(int mode);
 time_t parseUTCEpoch(const char* dateStr, const char* timeStr);
@@ -481,6 +420,17 @@ int getRacePhase() {
   if (diff < 7200)   return 2;
   if (diff < 43200)  return 3;
   return 4;
+}
+
+// At the published start time the timing feed can still be waiting for its
+// authoritative Race/Started message.  This is neither LIVE nor FINISHED.
+// Keeping it explicit prevents the next-GP countdown from being shown as a
+// live race and makes reboot recovery deterministic.
+bool raceIsGettingReady() {
+  if (raceFinished || raceIsLive || f1RaceEndPending ||
+      currentRaceRound <= lastKnownFinishedRound ||
+      currentRaceStartEpoch <= 0) return false;
+  return time(nullptr) >= currentRaceStartEpoch;
 }
 
 time_t parseUTCEpoch(const char* dateStr, const char* timeStr) {
@@ -509,7 +459,7 @@ time_t parseUTCEpoch(const char* dateStr, const char* timeStr) {
 // ============================================================
 static void prepareJolpicaClient(WiFiClientSecure &client) {
   client.setInsecure();
-  client.setTimeout(20000);
+  client.setTimeout(5000);
   // Keep TLS buffers modest for the ESP8266, but not so small that normal
   // Jolpica TLS records/HTTP headers cause the connection to be dropped.
   client.setBufferSizes(2048, 1024);
@@ -541,7 +491,7 @@ void fetchLastRaceFromJolpica(bool forRebootReplay) {
     return;
   }
 
-  https.setTimeout(20000);
+  https.setTimeout(5000);
   https.setUserAgent("F1LiveController/1.0");
   https.setReuse(false);
   https.addHeader("Accept-Encoding", "identity");
@@ -600,6 +550,10 @@ void fetchLastRaceFromJolpica(bool forRebootReplay) {
 
   const char* rndS =
       doc["MRData"]["RaceTable"]["Races"][0]["round"];
+  const char* raceDate =
+      doc["MRData"]["RaceTable"]["Races"][0]["date"];
+  const char* raceTime =
+      doc["MRData"]["RaceTable"]["Races"][0]["time"];
 
   Serial.printf("last P1    = %s\n", con  ? con  : "NULL");
   Serial.printf("last GP    = %s\n", gpN ? gpN : "NULL");
@@ -646,6 +600,8 @@ void fetchLastRaceFromJolpica(bool forRebootReplay) {
   if (rndS) {
     currentRound = atoi(rndS);
   }
+  lastCompletedRaceStartEpoch =
+      (raceDate && raceTime) ? parseUTCEpoch(raceDate, raceTime) : 0;
 
       // Do NOT advance EEPROM_LAST_RACE_ROUND here.  The recovery block below
   // must be able to compare the newly observed Jolpica result against the
@@ -672,7 +628,19 @@ void fetchLastRaceFromJolpica(bool forRebootReplay) {
   // so the power-loss recovery condition could never fire.
   int persistedRound = EEPROM.read(EEPROM_LAST_RACE_ROUND);
 
-  if (!raceFinishedRecently() &&
+  // A missed result must be recorded even if the board was off, but an old
+  // result must NOT be converted into a new finish event.  The old code
+  // called handleRaceFinished() for any newly discovered historical round;
+  // that wrote EEPROM_LAST_RACE_TIME = now and replayed the chequered flag on
+  // every later boot.  Jolpica supplies the race start time, so use a
+  // conservative 16-hour window (up to four hours for the event plus the
+  // twelve-hour celebration window) before allowing the finish sequence.
+  bool resultStillRecent =
+      lastCompletedRaceStartEpoch > 0 &&
+      time(nullptr) >= lastCompletedRaceStartEpoch &&
+      difftime(time(nullptr), lastCompletedRaceStartEpoch) < 57600;
+
+  if (!raceFinishedRecently() && resultStillRecent &&
       completedRound >= 1 &&
       completedRound <= 40 &&
       persistedRound >= 1 &&
@@ -695,6 +663,29 @@ void fetchLastRaceFromJolpica(bool forRebootReplay) {
     // Existing finish path: checkered sequence, EEPROM finish timestamp,
     // WDC handling and next-GP refresh remain centralized here.
     handleRaceFinished(completedTeamID);
+  } else if (!raceFinishedRecently() &&
+             completedRound >= 1 && completedRound <= 40 &&
+             persistedRound >= 1 && persistedRound < completedRound) {
+    // Historical recovery: retain the winner/round for normal LIVE history,
+    // but deliberately leave the finish timestamp untouched and never show
+    // RACE COMPLETE or the animation.
+    Serial.printf("Historical result recovered: round %d (no replay)\n",
+                  completedRound);
+    checkSeasonRollover(completedRound);
+    lastKnownFinishedRound = completedRound;
+    EEPROM.write(EEPROM_LAST_RACE_ROUND, (uint8_t)completedRound);
+    EEPROM.commit();
+  } else if (!raceFinishedRecently() &&
+             completedRound >= 1 && completedRound <= 40 &&
+             persistedRound < 1) {
+    // Older builds could retain winner/GP text but leave the completed-round
+    // marker at zero. Without repairing it, the next-GP resolver starts at
+    // round 1 and scans the entire finished season on every boot.
+    Serial.printf("Historical result seeded: completed round %d (no replay)\n",
+                  completedRound);
+    lastKnownFinishedRound = completedRound;
+    EEPROM.write(EEPROM_LAST_RACE_ROUND, (uint8_t)completedRound);
+    EEPROM.commit();
   }
 
 }
@@ -704,7 +695,7 @@ void fetchSeasonTotal() {
   prepareJolpicaClient(client);
   HTTPClient https;
   https.begin(client, "https://api.jolpi.ca/ergast/f1/current.json?limit=1");
-  https.setTimeout(20000);
+  https.setTimeout(5000);
   https.setUserAgent("F1LiveController/1.0");
   https.setReuse(false);
   https.addHeader("Accept-Encoding", "identity"); // PATCH: courteous identification per Jolpica community norms
@@ -714,15 +705,13 @@ void fetchSeasonTotal() {
     finishJolpicaRequest(https, client);
     return;
   }
+  String payload = https.getString();
   JsonDocument filter;
   filter["MRData"]["total"] = true;
+  filter["MRData"]["RaceTable"]["season"] = true;
   JsonDocument doc;
     DeserializationError err =
-      deserializeJson(
-          doc,
-          https.getStream(),
-          DeserializationOption::Filter(filter)
-      );
+      deserializeJson(doc, payload, DeserializationOption::Filter(filter));
   
   finishJolpicaRequest(https, client);
   
@@ -733,6 +722,24 @@ void fetchSeasonTotal() {
   }
 
   const char* totS = doc["MRData"]["total"];
+  const char* seasonS = doc["MRData"]["RaceTable"]["season"];
+  if (seasonS) {
+    uint16_t jolpicaSeason = (uint16_t)atoi(seasonS);
+    uint16_t storedSeason = 0;
+    EEPROM.get(EEPROM_JOLPICA_SEASON, storedSeason);
+    if (jolpicaSeason >= 2000 && jolpicaSeason <= 2100) {
+      if (storedSeason != 0 && storedSeason != jolpicaSeason) {
+        Serial.printf("Jolpica: season rollover %u -> %u\n", storedSeason, jolpicaSeason);
+        checkSeasonRollover(0);
+        lastKnownFinishedRound = 0;
+        EEPROM.write(EEPROM_LAST_RACE_ROUND, 0);
+        EEPROM.write(EEPROM_RACE_STARTED_ROUND, 0);
+        EEPROM.write(EEPROM_RACE_ENDED_ROUND, 0);
+      }
+      EEPROM.put(EEPROM_JOLPICA_SEASON, jolpicaSeason);
+      EEPROM.commit();
+    }
+  }
   if (totS) {
     totalRounds = atoi(totS);
     // PATCH: persist so a fetch failure right after a power cycle doesn't
@@ -746,7 +753,10 @@ void fetchSeasonTotal() {
 }
 void buildNextGPMarquee() {
   if (raceStartEpoch == 0) {
-    strcpy(nextGPMarquee, "NEXT GP: TBC");
+    if (strcmp(raceName, "NEXT SEASON") == 0)
+      strcpy(nextGPMarquee, "NEXT SEASON: CALENDAR PENDING");
+    else
+      strcpy(nextGPMarquee, "NEXT GP: CALENDAR PENDING");
     return;
   }
 
@@ -776,8 +786,56 @@ void buildNextGPMarquee() {
     t->tm_min
   );
 }
+
+int displaySeasonYear() {
+  time_t now = time(nullptr);
+  if (now > 1700000000) {
+    struct tm* tm_ = gmtime(&now);
+    if (tm_) return 1900 + tm_->tm_year;
+  }
+  uint16_t season = 0;
+  EEPROM.get(EEPROM_JOLPICA_SEASON, season);
+  return (season >= 2000 && season <= 2100) ? season : 0;
+}
+
+void buildLiveTopThreeMarquee() {
+  buildDriverTicker();
+}
+
+void buildDriverTicker() {
+  // Driver callsigns are intentionally a post-race presentation only. During
+  // the race the card shows the leading constructor; TopThree still drives
+  // that constructor and the Nano pulse internally.
+  if (raceIsLive && !raceFinished) {
+    driverTicker[0] = '\0';
+    return;
+  }
+  snprintf(driverTicker, sizeof(driverTicker), "P1 %s  |  P2 %s  |  P3 %s",
+           liveP1Tla, liveP2Tla, liveP3Tla);
+  driverTickerX = 8;
+}
+
+void updateDriverTicker() {
+  if (bootWaitingForJolpica || seasonScreenActive || currentMode != MODE_LIVE) return;
+  if (!driverTicker[0]) return;
+  if (millis() - lastDriverTickerUpdate < marqueeInterval) return;
+  lastDriverTickerUpdate = millis();
+
+  // The lower line of the constructor card is reserved for the live/post-race
+  // driver ticker. It never touches the next-GP marquee in the top bar.
+  tft.fillRect(8, 62, 148, 9, C_PANEL);
+  tft.setTextColor(C_WHITE); tft.setTextSize(1); tft.setTextWrap(false);
+  tft.setCursor(driverTickerX, 63); tft.print(driverTicker);
+  tft.setTextWrap(true);
+
+  int width = strlen(driverTicker) * 6;
+  if (width <= 148) return;
+  --driverTickerX;
+  if (driverTickerX < -width) driverTickerX = 148;
+}
+
 void updateNextGPMarquee() {
-  if (seasonScreenActive) return;
+  if (bootWaitingForJolpica || seasonScreenActive) return;
 
   if (millis() - lastMarqueeUpdate < marqueeInterval)
     return;
@@ -810,15 +868,56 @@ void updateNextGPMarquee() {
 void fetchNextRaceFromJolpica() {
   if (!silentJolpicaRefresh) drawStatusLine("Fetching next GP...", C_YELLOW);
 
-  // Start immediately after the last completed race.
-  int startRound = EEPROM.read(EEPROM_LAST_RACE_ROUND) + 1;
+  // Start immediately after the most reliable completed-round marker.  The
+  // EEPROM byte may be erased by a fresh flash, but Jolpica's /last result
+  // has already populated currentRound/lastKnownFinishedRound in this boot.
+  // Never fall back to round 1 and walk an entire completed season.
+  int completedRound = EEPROM.read(EEPROM_LAST_RACE_ROUND);
+  if (lastKnownFinishedRound > completedRound) completedRound = lastKnownFinishedRound;
+  if (currentRound > completedRound) completedRound = currentRound;
+  // A confirmed final championship is an authoritative season-complete
+  // marker even if an upload/reset left the single EEPROM round byte empty.
+  // It prevents a later refresh from ever restarting at round 1.
+  if ((isFinalRound || wdcConfirmed) && totalRounds > completedRound)
+    completedRound = totalRounds;
+  int startRound = completedRound + 1;
 
-  if (startRound < 1 || startRound > totalRounds)
-    startRound = 1;
+  if (startRound < 1) startRound = 1;
+
+  // The current season is complete. Do not wrap 24 -> 1 and scan old races:
+  // that causes long blocking HTTPS loops, API rate limits, and a stale F1
+  // socket after the finale. Jolpica's season metadata is the authority for
+  // the round count; the first race of the next season will be discovered
+  // only after Jolpica's `current` season actually rolls over.
+  if (startRound > totalRounds) {
+    scheduledRound = -1;
+    currentRaceRound = -1;
+    currentRaceStartEpoch = 0;
+    raceStartEpoch = 0;
+    // Do not pretend that round 1 of the old season is next.  Jolpica may
+    // not have published the following calendar yet, so state that clearly.
+    strncpy(raceName, "NEXT SEASON", sizeof(raceName) - 1);
+    raceName[sizeof(raceName) - 1] = '\0';
+    buildNextGPMarquee();
+    if (lastOffSeasonDetailsFetch == 0 ||
+        millis() - lastOffSeasonDetailsFetch >= offSeasonDetailsInterval) {
+      lastOffSeasonDetailsFetch = millis();
+      offSeasonPodiumPending = true;
+      offSeasonSchedulePending = true;
+      if (!silentJolpicaRefresh) bootWaitingForJolpica = true;
+      offSeasonDetailsNotBefore = millis() + 10000;
+    }
+    Serial.printf("Jolpica: season complete at round %d/%d; awaiting next season schedule\n",
+                  startRound - 1, totalRounds);
+    return;
+  }
 
   time_t now = time(nullptr);
 
-  const int MAX_ATTEMPTS_PER_ROUND = 3;
+  // One bounded attempt prevents a temporary API outage from blocking the
+  // TFT, button, and timing socket for tens of seconds. The next scheduled
+  // refresh retries safely.
+  const int MAX_ATTEMPTS_PER_ROUND = 1;
 
   for (int round = startRound; round <= totalRounds; round++) {
 
@@ -851,7 +950,7 @@ void fetchNextRaceFromJolpica() {
         continue;
       }
 
-      https.setTimeout(10000);
+      https.setTimeout(5000);
       https.setUserAgent("F1LiveController/1.0");
       https.setReuse(false);
       https.addHeader("Accept-Encoding", "identity");
@@ -940,7 +1039,13 @@ void fetchNextRaceFromJolpica() {
           // without requesting SessionStatus again. Otherwise stay non-live until
           // the WSS delivers SessionStatus=Started.
           int startedRound = EEPROM.read(EEPROM_RACE_STARTED_ROUND);
-          if (startedRound == round) {
+          int endedRound = EEPROM.read(EEPROM_RACE_ENDED_ROUND);
+          if (endedRound == round) {
+            f1RaceEndPending = true;
+            raceIsLive = false;
+            f1RaceActive = false;
+            lightsOutTriggered = true;
+          } else if (startedRound == round) {
             raceIsLive = true;
             f1RaceActive = true;
             lightsOutTriggered = true;
@@ -1029,6 +1134,112 @@ void fetchNextRaceFromJolpica() {
   );
 }
 
+// Fetch only the final podium once the season is over. This is a compact
+// Jolpica response and avoids retaining any large F1 live-timing payload.
+void fetchFinalPodiumFromJolpica() {
+  WiFiClientSecure client;
+  prepareJolpicaClient(client);
+  // The three-place result response is currently ~2.3 KB.  This one-shot,
+  // off-season request has no live socket open, so a 4 KB RX buffer avoids
+  // truncating the JSON while keeping the live timing buffer at 2 KB.
+  client.setBufferSizes(4096, 1024);
+  HTTPClient https;
+  https.begin(client, "https://api.jolpi.ca/ergast/f1/current/last/results.json?limit=3");
+  https.setTimeout(5000);
+  https.setUserAgent("F1LiveController/1.0");
+  https.setReuse(false);
+  https.addHeader("Accept-Encoding", "identity");
+  int code = https.GET();
+  if (code != 200) {
+    Serial.printf("Jolpica podium HTTP %d\n", code);
+    finishJolpicaRequest(https, client);
+    return;
+  }
+  String payload = https.getString();
+  finishJolpicaRequest(https, client);
+  JsonDocument filter;
+  for (uint8_t i = 0; i < 3; ++i) {
+    filter["MRData"]["RaceTable"]["Races"][0]["Results"][i]["Driver"]["code"] = true;
+    filter["MRData"]["RaceTable"]["Races"][0]["Results"][i]["Constructor"]["name"] = true;
+  }
+  JsonDocument doc;
+  DeserializationError err = deserializeJson(doc, payload, DeserializationOption::Filter(filter));
+  if (err) {
+    Serial.printf("Jolpica podium parse err: %s (body=%u bytes)\n",
+                  err.c_str(), payload.length());
+    return;
+  }
+  char* tlas[] = { liveP1Tla, liveP2Tla, liveP3Tla };
+  for (uint8_t i = 0; i < 3; ++i) {
+    const char* code = doc["MRData"]["RaceTable"]["Races"][0]["Results"][i]["Driver"]["code"];
+    if (code) {
+      strncpy(tlas[i], code, 3);
+      tlas[i][3] = '\0';
+    }
+  }
+  const char* team = doc["MRData"]["RaceTable"]["Races"][0]["Results"][0]["Constructor"]["name"];
+  if (team) {
+    strncpy(liveP1Team, team, sizeof(liveP1Team) - 1);
+    liveP1Team[sizeof(liveP1Team) - 1] = '\0';
+  }
+  for (uint8_t i = 0; i < 3; ++i) {
+    const char* tla = tlas[i];
+    for (uint8_t j = 0; j < 3; ++j)
+      EEPROM.write(EEPROM_LAST_PODIUM_TLA + (i * 4) + j, tla[j]);
+    EEPROM.write(EEPROM_LAST_PODIUM_TLA + (i * 4) + 3, '\0');
+  }
+  EEPROM.commit();
+  buildDriverTicker();
+  if (currentMode == MODE_LIVE && raceFinished)
+    updateTeamDisplay(lastRaceTeamID, false);
+  Serial.printf("Jolpica podium: P1=%s P2=%s P3=%s\n", liveP1Tla, liveP2Tla, liveP3Tla);
+}
+
+// During the off-season, `current` may still be last season. Query next
+// season round 1 directly, but leave TBC intact if Jolpica has not published
+// it yet.
+void fetchNextSeasonFirstRace() {
+  uint16_t season = 0;
+  EEPROM.get(EEPROM_JOLPICA_SEASON, season);
+  if (season < 2000 || season > 2100) return;
+  WiFiClientSecure client;
+  prepareJolpicaClient(client);
+  HTTPClient https;
+  String url = "https://api.jolpi.ca/ergast/f1/" + String(season + 1) + "/1.json";
+  https.begin(client, url);
+  https.setTimeout(5000);
+  https.setUserAgent("F1LiveController/1.0");
+  https.setReuse(false);
+  https.addHeader("Accept-Encoding", "identity");
+  int code = https.GET();
+  if (code != 200) {
+    Serial.printf("Jolpica next-season HTTP %d\n", code);
+    finishJolpicaRequest(https, client);
+    return;
+  }
+  String payload = https.getString();
+  finishJolpicaRequest(https, client);
+  JsonDocument doc;
+  DeserializationError err = deserializeJson(doc, payload);
+  if (err) {
+    Serial.printf("Jolpica next-season parse err: %s\n", err.c_str());
+    return;
+  }
+  JsonVariant race = doc["MRData"]["RaceTable"]["Races"][0];
+  const char* name = race["raceName"];
+  const char* date = race["date"];
+  const char* rtime = race["time"];
+  if (!name || !date || !rtime) return;
+  strncpy(raceName, name, sizeof(raceName) - 1);
+  raceName[sizeof(raceName) - 1] = '\0';
+  char* gp = strstr(raceName, " Grand Prix");
+  if (gp) *gp = '\0';
+  raceStartEpoch = parseUTCEpoch(date, rtime);
+  scheduledRound = 1;
+  buildNextGPMarquee();
+  Serial.printf("Jolpica next season: %s round 1\n", raceName);
+}
+
 void checkRaceFinishViaJolpica() {
   if (jolpicaBusy) return;
 
@@ -1048,7 +1259,7 @@ void checkRaceFinishViaJolpica() {
   HTTPClient https;
 
   https.begin(client, "https://api.jolpi.ca/ergast/f1/current/last/results.json?limit=1");
-  https.setTimeout(20000);
+  https.setTimeout(5000);
   https.setUserAgent("F1LiveController/1.0");
   https.setReuse(false);
   https.addHeader("Accept-Encoding", "identity");
@@ -1061,17 +1272,20 @@ void checkRaceFinishViaJolpica() {
     return;
   }
 
-  JsonDocument filter;
-  filter["MRData"]["RaceTable"]["Races"][0]["Results"][0]["Constructor"]["name"] = true;
-  filter["MRData"]["RaceTable"]["Races"][0]["round"] = true;
-
-  JsonDocument doc;
-  DeserializationError err = deserializeJson(
-    doc, https.getStream(), DeserializationOption::Filter(filter));
+  // /last/results is a small response (~1.2 KB).  ArduinoJson's nested-array
+  // filter can silently omit Results[0] on this endpoint, which previously
+  // made every automatic finish check report "fields missing". Parse the
+  // complete, bounded response instead; this call runs only at finish / every
+  // two minutes and has ample heap headroom.
+  String payload = https.getString();
   finishJolpicaRequest(https, client);
 
+  JsonDocument doc;
+  DeserializationError err = deserializeJson(doc, payload);
+
   if (err) {
-    Serial.printf("Auto-check: parse err: %s\n", err.c_str());
+    Serial.printf("Auto-check: parse err: %s (body=%u bytes)\n",
+                  err.c_str(), payload.length());
     jolpicaBusy = false;
     return;
   }
@@ -1089,9 +1303,26 @@ void checkRaceFinishViaJolpica() {
 
   int finishedRound = atoi(rndS);
   int teamID = getTeamID(String(con));
+  Serial.printf("Jolpica: latest official result is round %d, P1=%s\n",
+                finishedRound, con);
 
-  // Only act if this is a result we have not already processed and the Pi
-  // has not already told us the race finished.
+  // This poll resolves only the race currently tracked by this device.  Do
+  // not let an out-of-order schedule refresh or a later published result
+  // finish the wrong GP.
+  if (finishedRound != currentRaceRound) {
+    Serial.printf("Jolpica result is round %d; tracking round %d — ignored\n",
+                  finishedRound, currentRaceRound);
+    jolpicaBusy = false;
+    return;
+  }
+
+  // The official result endpoint is now authoritative for this race. Queue a
+  // separate podium fetch regardless of whether the finish handler already
+  // ran; this covers reboots/duplicate polls where the round marker matches.
+  offSeasonPodiumPending = true;
+  offSeasonDetailsNotBefore = millis() + 1000;
+
+  // Only act once for a newly published result.
   if (finishedRound != lastKnownFinishedRound && teamID >= 1 && !raceFinished) {
     checkSeasonRollover(finishedRound);
     lastKnownFinishedRound = finishedRound;
@@ -1101,7 +1332,7 @@ void checkRaceFinishViaJolpica() {
     if (!wdcConfirmed && finishedRound >= totalRounds) isFinalRound = true;
 
     Serial.printf(
-      "Auto-check: Jolpica confirms round %d finished, P1=%s (no Pi push seen)\n",
+      "Jolpica confirms round %d finished, P1=%s\n",
       finishedRound, teamNames[teamID]);
 
     if (currentMode == MODE_LIVE) updateTeamDisplay(teamID, true);
@@ -1112,6 +1343,11 @@ void checkRaceFinishViaJolpica() {
     f1RaceActive = false;
 
     handleRaceFinished(teamID);
+    // Fetch the official three-place result separately, after the matching
+    // result is known. It is deferred so it cannot block finish animation or
+    // the race-end state transition.
+    offSeasonPodiumPending = true;
+    offSeasonDetailsNotBefore = millis() + 5000;
     if (currentMode == MODE_LIVE) updateInfoLine();
   } else if (finishedRound != lastKnownFinishedRound) {
     // Keep rollover tracking in sync even if the constructor could not be
@@ -1149,16 +1385,16 @@ void checkSeasonRollover(int newCompletedRound) {
     pendingJolpicaWDC = 0;
     pendingJolpicaWDCPolls = 0;
 
-    // Clear pending Pi confirmation
-    wdcConfirmationPending = false;
-    pendingConfirmedTeamID = 0;
-
     // Clear old season-end screen state
     seasonScreenActive = false;
     seasonAnimationPlayedThisBoot = false;
 
     // DO NOT clear EEPROM_WDC_CHAMP.
     // It is still the defending champion.
+    EEPROM.write(EEPROM_WCC_CONFIRMED_FLAG, 0);
+    uint16_t noSeason = 0;
+    EEPROM.put(EEPROM_JOLPICA_SEASON, noSeason);
+    EEPROM.commit();
 
     Serial.println("Season rollover detected — WDC state reset for new season");
   }
@@ -1181,34 +1417,144 @@ bool raceFinishAnimEligible(int round) {
   return !raceAnimationPlayedThisBoot;
 }
 
-// PATCH: new function. Closes the last Pi-dependency gap: WDC *confirmation*
-// (as opposed to just detecting that the final race finished) previously
-// only ever happened via a Pi push's wdc_team/wdc_status=confirmed params.
-// If the Pi was down through the whole finale, isFinalRound/pendingWDC would
-// correctly show "WDC PENDING" (via checkRaceFinishViaJolpica) but the gold
-// champion screen would never fire. Once the season is actually over, the
-// P1 entry in Jolpica's current driver standings IS the champion (barring a
-// rare post-hoc penalty/appeal), so we can confirm it the same way.
-// NOTE: not verified against a live response — confirm the field path
-// (StandingsLists[0].DriverStandings[0].Constructors[0].name) once you can
-// test against api.jolpi.ca, since I can't reach that domain from here.
-// PATCH: new function. Extracted so the exact same confirm-and-celebrate
-// logic can be reached from three places: checkWDCViaJolpica() (below),
-// the Pi's live confirmed push, and a deferred confirmation that arrived
-// before the race-finished push was processed (see wdcConfirmationPending).
-void finalizeWDCConfirmation(int cid) {
+// Confirm the Constructors' Champion only from two matching Jolpica
+// constructor-standings polls after the final-round result is confirmed.
+void finalizeWDCConfirmation(int cid, const char* driverName) {
+  // Never open another HTTPS connection from a standings callback.  That
+  // was the Soft-WDT reset in the supplied log: confirmation was followed by
+  // a second TLS handshake before loop() could run again.
   wdcTeamID = cid; wdcConfirmed = true; pendingWDC = false;
   EEPROM.write(EEPROM_WDC_CHAMP, cid);
+  EEPROM.write(EEPROM_WCC_CONFIRMED_FLAG, EEPROM_WCC_CONFIRMED_MAGIC);
+  if (driverName && driverName[0]) {
+    strncpy(defendingWDCDriver, driverName, EEPROM_WDC_DRIVER_NAME_LEN);
+    defendingWDCDriver[EEPROM_WDC_DRIVER_NAME_LEN] = '\0';
+    for (uint8_t i = 0; i < EEPROM_WDC_DRIVER_NAME_LEN; ++i)
+      EEPROM.write(EEPROM_WDC_DRIVER_NAME + i, defendingWDCDriver[i]);
+  }
   time_t nowT = time(nullptr);
   if (nowT > 1700000000) EEPROM.put(EEPROM_SEASON_TIME, nowT);
   EEPROM.commit();
-  Serial.printf("WDC confirmed: %s\n", teamNames[cid]);
-  if (!seasonAnimationPlayedThisBoot) { delay(1500); triggerSeasonEndCelebration(cid); }
+  Serial.printf("WCC confirmed: %s\n", teamNames[cid]);
+  wdcValidationDoneThisBoot = true;
+  // The driver name must be refreshed with the same final-season authority;
+  // an old non-empty EEPROM name is not proof that it belongs to this WCC.
+  wdcDriverFetchPending = true;
+  wdcDriverFetchNotBefore = millis() + 5000;
+  if (!bootWaitingForJolpica && currentMode == MODE_DISPLAY &&
+      !seasonAnimationPlayedThisBoot)
+    triggerSeasonEndCelebration(cid);
+  if (bootWaitingForJolpica && !wdcDriverFetchPending)
+    presentLoadedMode();
+}
+
+// This endpoint is queried only once a Constructors' Champion is already
+// confirmed. It is intentionally separate: constructorStandings responses do
+// not contain DriverStandings.
+String fetchWDCDriverName() {
+  WiFiClientSecure client;
+  prepareJolpicaClient(client);
+  HTTPClient https;
+  https.begin(client, "https://api.jolpi.ca/ergast/f1/current/driverStandings/1.json?limit=1");
+  // This is optional display data.  A short deadline is preferable to a
+  // stalled controller if the standings endpoint is slow.
+  https.setTimeout(2500);
+  https.setUserAgent("F1LiveController/1.0");
+  https.setReuse(false);
+  https.addHeader("Accept-Encoding", "identity");
+  int code = https.GET();
+  if (code != 200) {
+    Serial.printf("WDC driver check HTTP %d\n", code);
+    finishJolpicaRequest(https, client);
+    return "";
+  }
+  String payload = https.getString();
+  finishJolpicaRequest(https, client);
+  JsonDocument filter;
+  filter["MRData"]["StandingsTable"]["StandingsLists"][0]
+        ["DriverStandings"][0]["Driver"]["givenName"] = true;
+  filter["MRData"]["StandingsTable"]["StandingsLists"][0]
+        ["DriverStandings"][0]["Driver"]["familyName"] = true;
+  JsonDocument doc;
+  DeserializationError err = deserializeJson(doc, payload, DeserializationOption::Filter(filter));
+  if (err) {
+    Serial.printf("WDC driver check parse err: %s\n", err.c_str());
+    return "";
+  }
+  const char* given = doc["MRData"]["StandingsTable"]["StandingsLists"][0]
+                         ["DriverStandings"][0]["Driver"]["givenName"];
+  const char* family = doc["MRData"]["StandingsTable"]["StandingsLists"][0]
+                          ["DriverStandings"][0]["Driver"]["familyName"];
+  if (!given || !family) return "";
+  return String(given) + " " + family;
+}
+
+// Run optional off-season lookups as independent, deferred jobs.  In
+// particular, this must never be called from WCC confirmation itself: that
+// path must finish, persist and return to loop() promptly.
+void serviceDeferredJolpicaDetails() {
+  if (jolpicaBusy || WiFi.status() != WL_CONNECTED) return;
+
+  // The driver's name is part of the confirmed champion card, so it has
+  // priority over optional podium/calendar work and is not held behind their
+  // 30-second TLS spacing timer.
+  if (wdcDriverFetchPending) {
+    if ((long)(millis() - wdcDriverFetchNotBefore) < 0) return;
+    wdcDriverFetchPending = false;
+    jolpicaBusy = true;
+    String name = fetchWDCDriverName();
+    jolpicaBusy = false;
+    if (!name.length()) {
+      // A failed optional fetch never retries tightly or blocks normal use.
+      wdcDriverFetchPending = true;
+      wdcDriverFetchNotBefore = millis() + offSeasonDetailsInterval;
+      return;
+    }
+    strncpy(defendingWDCDriver, name.c_str(), EEPROM_WDC_DRIVER_NAME_LEN);
+    defendingWDCDriver[EEPROM_WDC_DRIVER_NAME_LEN] = '\0';
+    for (uint8_t i = 0; i < EEPROM_WDC_DRIVER_NAME_LEN; ++i)
+      EEPROM.write(EEPROM_WDC_DRIVER_NAME + i, defendingWDCDriver[i]);
+    EEPROM.commit();
+    Serial.printf("WDC driver confirmed: %s\n", defendingWDCDriver);
+    if (seasonScreenActive) drawSeasonEndScreen(wdcTeamID);
+    else if (currentMode == MODE_DISPLAY) updateTeamDisplay(wdcTeamID, false);
+    if (bootWaitingForJolpica && wdcValidationDoneThisBoot)
+      presentLoadedMode();
+    return;
+  }
+
+  if ((long)(millis() - offSeasonDetailsNotBefore) < 0) return;
+
+  if (offSeasonPodiumPending) {
+    offSeasonPodiumPending = false;
+    jolpicaBusy = true;
+    fetchFinalPodiumFromJolpica();
+    jolpicaBusy = false;
+    // Keep separate TLS sessions well apart on the ESP8266.
+    offSeasonDetailsNotBefore = millis() + 30000;
+    return;
+  }
+
+  if (offSeasonSchedulePending) {
+    offSeasonSchedulePending = false;
+    jolpicaBusy = true;
+    fetchNextSeasonFirstRace();
+    jolpicaBusy = false;
+  }
+
+  if (bootWaitingForJolpica && !offSeasonPodiumPending &&
+      !offSeasonSchedulePending &&
+      (!isFinalRound || wdcValidationDoneThisBoot)) {
+    Serial.println("Jolpica boot details complete; presenting selected mode.");
+    presentLoadedMode();
+  }
 }
 
 void checkWDCViaJolpica() {
   if (jolpicaBusy) return;
-  if (wdcConfirmed || !isFinalRound || !raceFinished) return;
+  // Final standings can appear long after the short race-finish display
+  // window. The confirmed-season gate is intentionally persistent.
+  if (!isFinalRound || (wdcConfirmed && wdcValidationDoneThisBoot)) return;
 
   jolpicaBusy = true;
 
@@ -1218,10 +1564,10 @@ void checkWDCViaJolpica() {
 
   https.begin(
     client,
-    "https://api.jolpi.ca/ergast/f1/current/driverStandings.json"
+    "https://api.jolpi.ca/ergast/f1/current/constructorStandings/1.json?limit=1"
   );
 
-  https.setTimeout(20000);
+  https.setTimeout(5000);
   https.setUserAgent("F1LiveController/1.0");
   https.setReuse(false);
   https.addHeader("Accept-Encoding", "identity");
@@ -1229,7 +1575,7 @@ void checkWDCViaJolpica() {
   int code = https.GET();
 
   if (code != 200) {
-    Serial.printf("WDC check: HTTP %d\n", code);
+    Serial.printf("WCC check: HTTP %d\n", code);
     finishJolpicaRequest(https, client);
     jolpicaBusy = false;
     return;
@@ -1237,29 +1583,38 @@ void checkWDCViaJolpica() {
 
   JsonDocument filter;
   filter["MRData"]["StandingsTable"]["StandingsLists"][0]
-        ["DriverStandings"][0]["Constructors"][0]["name"] = true;
+        ["ConstructorStandings"][0]["Constructor"]["name"] = true;
+  filter["MRData"]["StandingsTable"]["StandingsLists"][0]
+        ["DriverStandings"][0]["Driver"]["givenName"] = true;
+  filter["MRData"]["StandingsTable"]["StandingsLists"][0]
+        ["DriverStandings"][0]["Driver"]["familyName"] = true;
 
+  // Use a completed body rather than parsing directly from the TLS stream.
+  // The result resolver exposed an ESP8266 stream truncation/InvalidInput
+  // failure; championship confirmation must not inherit that race-day risk.
+  String payload = https.getString();
   JsonDocument doc;
   DeserializationError err = deserializeJson(
     doc,
-    https.getStream(),
+    payload,
     DeserializationOption::Filter(filter)
   );
 
   finishJolpicaRequest(https, client);
 
   if (err) {
-    Serial.printf("WDC check: parse err: %s\n", err.c_str());
+    Serial.printf("WCC check: parse err: %s (body=%u bytes)\n",
+                  err.c_str(), payload.length());
     jolpicaBusy = false;
     return;
   }
 
   const char* con =
     doc["MRData"]["StandingsTable"]["StandingsLists"][0]
-       ["DriverStandings"][0]["Constructors"][0]["name"];
+       ["ConstructorStandings"][0]["Constructor"]["name"];
 
   if (!con) {
-    Serial.println("WDC check: constructor missing");
+    Serial.println("WCC check: constructor missing");
     jolpicaBusy = false;
     return;
   }
@@ -1267,13 +1622,13 @@ void checkWDCViaJolpica() {
   int cid = getTeamID(String(con));
 
   if (cid < 1 || cid > 11) {
-    Serial.println("WDC check: unknown constructor");
+    Serial.println("WCC check: unknown constructor");
     jolpicaBusy = false;
     return;
   }
 
   Serial.printf(
-    "WDC check: standings candidate = %s\n",
+    "WCC check: constructor standings candidate = %s\n",
     teamNames[cid]
   );
 
@@ -1282,7 +1637,7 @@ void checkWDCViaJolpica() {
     pendingJolpicaWDCPolls = 1;
 
     Serial.printf(
-      "WDC check: candidate recorded (%s), waiting for confirmation poll\n",
+      "WCC check: candidate recorded (%s), waiting for confirmation poll\n",
       teamNames[cid]
     );
 
@@ -1293,20 +1648,17 @@ void checkWDCViaJolpica() {
   pendingJolpicaWDCPolls++;
 
   Serial.printf(
-    "WDC check: %s seen %d consecutive polls\n",
+    "WCC check: %s seen %d consecutive polls\n",
     teamNames[cid],
     pendingJolpicaWDCPolls
   );
 
   if (pendingJolpicaWDCPolls >= 2) {
     Serial.printf(
-      "Auto-check: WDC confirmed via Jolpica standings: %s\n",
+      "Jolpica confirms Constructors' Champion: %s\n",
       teamNames[cid]
     );
 
-    // finalizeWDCConfirmation() may perform the season-end animation and
-    // block for several seconds, but it does not perform another Jolpica
-    // request. Release the lock immediately afterwards.
     finalizeWDCConfirmation(cid);
 
     pendingJolpicaWDC = 0;
@@ -1323,17 +1675,13 @@ void setup() {
   delay(200);
   nanoSerial.begin(9600);
   pinMode(BUTTON_PIN, INPUT_PULLUP);
-  EEPROM.begin(64);
-  loadPersistentTestState();
+  EEPROM.begin(96);
 
   tft.initR(INITR_BLACKTAB);
   tft.setRotation(1);
   drawBootScreen();
 
   connectWiFi();
-  server.begin();
-  Serial.printf("HTTP server on %s:8080\n", WiFi.localIP().toString().c_str());
-  restorePersistentTestState();
 
   // Register the direct F1 SignalR client once. It reconnects from loop()
   // if F1 or Wi-Fi is temporarily unavailable.
@@ -1374,13 +1722,41 @@ void setup() {
     EEPROM.write(EEPROM_TOTAL_ROUNDS, 24);        // PATCH: sane default season length
     EEPROM.write(EEPROM_LAST_RACE_ROUND, 0);   // no completed race known yet
     EEPROM.write(EEPROM_RACE_STARTED_ROUND, 0); // no race-start event known yet
+    EEPROM.write(EEPROM_RACE_ENDED_ROUND, 0);   // no live F1 end hint known yet
+    EEPROM.put(EEPROM_RACE_ENDED_TIME, zero);
+    EEPROM.write(EEPROM_WCC_CONFIRMED_FLAG, 0);
+    for (uint8_t i = 0; i < EEPROM_WDC_DRIVER_NAME_LEN; ++i)
+      EEPROM.write(EEPROM_WDC_DRIVER_NAME + i, 0);
+    bool initSaved = EEPROM.commit();
+    Serial.printf("EEPROM init commit: %s (magic now 0x%02X)\n",
+                  initSaved ? "OK" : "FAILED", EEPROM.read(EEPROM_INIT_FLAG));
+  }
+
+  // One-time migration from the old, unsafe championship value. Earlier
+  // builds could store a race winner or the leading driver's constructor in
+  // this slot. McLaren is the known defending Constructors' Champion for the
+  // installed season; after this migration the slot changes only after the
+  // final-round result and confirmed Jolpica constructor standings.
+  if (EEPROM.read(EEPROM_CHAMPION_SCHEMA) != CHAMPION_SCHEMA_VERSION) {
+    EEPROM.write(EEPROM_WDC_CHAMP, TEAM_MCLAREN);
+    EEPROM.write(EEPROM_CHAMPION_SCHEMA, CHAMPION_SCHEMA_VERSION);
     EEPROM.commit();
+    Serial.println("WCC migration: defending Constructors' Champion = McLAREN");
   }
 
   int savedMode = EEPROM.read(EEPROM_SAVED_MODE);
   if (savedMode < 0 || savedMode >= MODE_COUNT) savedMode = MODE_LIVE;
   currentMode = savedMode;
   int savedWDC = EEPROM.read(EEPROM_WDC_CHAMP);
+  for (uint8_t i = 0; i < EEPROM_WDC_DRIVER_NAME_LEN; ++i)
+    defendingWDCDriver[i] = EEPROM.read(EEPROM_WDC_DRIVER_NAME + i);
+  defendingWDCDriver[EEPROM_WDC_DRIVER_NAME_LEN] = '\0';
+  bool savedWCCConfirmed =
+    EEPROM.read(EEPROM_WCC_CONFIRMED_FLAG) == EEPROM_WCC_CONFIRMED_MAGIC;
+  if (savedWCCConfirmed && savedWDC >= 1 && savedWDC <= 11) {
+    wdcConfirmed = true;
+    wdcTeamID = savedWDC;
+  }
 
   // FIX 1: seed colour from EEPROM before ANY Jolpica call
   {
@@ -1391,6 +1767,17 @@ void setup() {
     }
     for (int i = 0; i < 20; i++) lastGPName[i] = EEPROM.read(EEPROM_LAST_GP_NAME + i);
     lastGPName[20] = '\0';
+    char* storedTlas[] = { liveP1Tla, liveP2Tla, liveP3Tla };
+    for (uint8_t i = 0; i < 3; ++i) {
+      bool valid = true;
+      for (uint8_t j = 0; j < 3; ++j) {
+        uint8_t b = EEPROM.read(EEPROM_LAST_PODIUM_TLA + (i * 4) + j);
+        if (b < 'A' || b > 'Z') valid = false;
+        storedTlas[i][j] = (char)b;
+      }
+      storedTlas[i][3] = '\0';
+      if (!valid) strcpy(storedTlas[i], "---");
+    }
     // PATCH: seed totalRounds too, so a fetch failure right after a power
     // cycle doesn't fall back to the hardcoded default of 24.
     int savedTotalRounds = EEPROM.read(EEPROM_TOTAL_ROUNDS);
@@ -1404,30 +1791,6 @@ void setup() {
     } else {
       lastKnownFinishedRound = -1;
     }
-  }
-
-  // PERSISTENT TEST BOOT ISOLATION. If a test state exists, do not run any
-  // production finish reconstruction or open the real F1 WSS. The test state
-  // is intentionally self-contained until /test/reset is called.
-  if (persistentTestModeActive) {
-    nanoReady = true;
-    drawMainScreen();
-    if (persistentTestModeLive) {
-      // Explicitly send exactly one simulated live pulse. Do not call
-      // applyMode() first, because MODE_LIVE would pulse a second time.
-      sendToNano(persistentTestLeaderTeam);
-      lastSentTeam = persistentTestLeaderTeam;
-      sendToNano(CMD_PULSE);
-      updateTeamDisplay(persistentTestLeaderTeam, true);
-      updateStatus("TEST LIVE", C_GREEN);
-      updateInfoLine();
-    } else if (persistentTestModeComplete) {
-      updateTeamDisplay(persistentTestLeaderTeam, true);
-      updateStatus("TEST COMPLETE", C_GREEN);
-      updateInfoLine();
-    }
-    Serial.println("TEST BOOT: production Jolpica/WSS bootstrap skipped.");
-    return;
   }
 
   // PATH A: season end within 12h
@@ -1447,9 +1810,17 @@ void setup() {
     lastKnownFinishedRound = totalRounds;
     isFinalRound = true;
     fetchNextRaceFromJolpica();
-    drawSeasonEndScreen(savedWDC);
-    seasonScreenActive = true;
-    sendToNano(savedWDC); sendToNano(CMD_CHECKERED);
+    // The season celebration belongs exclusively to Display Mode. A reboot
+    // in LIVE or a team mode must not hijack that mode.
+    if (currentMode == MODE_DISPLAY) {
+      drawSeasonEndScreen(savedWDC);
+      seasonScreenActive = true;
+      sendToNano(savedWDC); sendToNano(CMD_CHECKERED);
+      triggerSeasonEndCelebration(savedWDC);
+    } else {
+      drawMainScreen();
+      applyMode(currentMode);
+    }
     // Season-end state never opens the live-race WSS.
     return;
   }
@@ -1498,24 +1869,35 @@ void setup() {
     // display purposes; applyMode() already has its own EEPROM fallback for
     // the defending-champion color regardless of wdcConfirmed's value.
     if (savedWDC >= 1 && savedWDC <= 11) wdcTeamID = savedWDC;
-    if (!wdcConfirmed && lastCompletedRound >= totalRounds) { pendingWDC = true; isFinalRound = true; }
+    if (lastCompletedRound >= totalRounds) {
+      isFinalRound = true;
+      // Do not present a possibly stale persisted champion before this boot
+      // validates the final constructor standings.
+      wdcConfirmed = false;
+      pendingWDC = true;
+      bootWaitingForJolpica = true;
+      // Revalidate persisted championship state once per boot. Older builds
+      // could mark the seeded defending team as already confirmed.
+      wdcValidationDoneThisBoot = false;
+      lastJolpicaPoll = millis() - jolpicaPollInterval;
+      lastWccConfirmationPoll = millis() - wccConfirmationPollInterval;
+    }
 
-    // PATCH: replay the checkered-flag animation on every reboot landing
-    // within 12h of the actual finish, but at most once per boot. If we boot
-    // into a different mode, defer to checkButton()'s first manual toggle
-    // into LIVE. Consumption is RAM-only; do not persist it in EEPROM.
+    // Replay only as part of this boot, only within twelve hours, and only
+    // when the saved mode was LIVE. A later manual mode toggle never replays
+    // an old race finish.
     bootFinishAnimEligible = raceFinishAnimEligible(lastCompletedRound);
     if (bootFinishAnimEligible && currentMode == MODE_LIVE) {
       triggerRaceFinishAnimation(lastRaceTeamID);
       raceAnimationPlayedThisBoot = true;
-      bootFinishAnimEligible = false;
     } else {
       drawMainScreen();
       updateTeamDisplay(lastRaceTeamID, true);
-      updateStatus(pendingWDC ? "WDC PENDING" : "FINISHED",
+      updateStatus(pendingWDC ? "WCC PENDING" : "FINISHED",
                    pendingWDC ? C_YELLOW      : C_GREEN);
       updateInfoLine();
     }
+    bootFinishAnimEligible = false;
     // applyMode() is the single authoritative LED/TFT state application.
     // Do not pre-send lastRaceTeamID here, or DISPLAY/team modes can inherit
     // a stale LIVE colour for a moment.
@@ -1541,52 +1923,6 @@ void setup() {
   }
   fetchNextRaceFromJolpica();
 
-  // POWER-LOSS / MISSED-FINISH RECOVERY:
-  // If Jolpica says round N is finished and the schedule has already moved
-  // to round N+1, this device is looking at a race that has just completed.
-  // This also repairs the older firmware state where EEPROM_LAST_RACE_ROUND
-  // was advanced by fetchLastRaceFromJolpica() before handleRaceFinished()
-  // could persist the finish timestamp.
-  //
-  // We only use this fallback when there is NO valid recent finish timestamp;
-  // an already-valid timestamp is handled by PATH B above.  This prevents a
-  // normal boot during a live race from being mistaken for a finished race.
-  {
-    time_t storedFinish = 0;
-    EEPROM.get(EEPROM_LAST_RACE_TIME, storedFinish);
-    time_t nowBoot = time(nullptr);
-    bool currentRaceIsNext =
-      (currentRaceRound > lastKnownFinishedRound && currentRaceStartEpoch > 0);
-    bool storedFinishInvalid =
-      (storedFinish < 1700000000 || storedFinish > nowBoot);
-
-    if (!raceFinished && currentRaceIsNext && storedFinishInvalid &&
-        lastKnownFinishedRound >= 1 &&
-        lastKnownFinishedRound < currentRaceRound &&
-        lastRaceTeamID >= 1 && lastRaceTeamID <= 11) {
-
-      Serial.printf("BOOT FINISH RECOVERY: round %d is complete; next/current round=%d; winner=%s\n",
-                    lastKnownFinishedRound, currentRaceRound,
-                    teamNames[lastRaceTeamID]);
-
-      raceFinished = true;
-      raceIsLive = false;
-      raceSunday = true;
-      f1RaceActive = false;
-      raceFinishedAtEpoch = nowBoot;
-      EEPROM.put(EEPROM_LAST_RACE_TIME, raceFinishedAtEpoch);
-      EEPROM.write(EEPROM_LAST_RACE, lastRaceTeamID);
-      EEPROM.write(EEPROM_LAST_RACE_ROUND, (uint8_t)lastKnownFinishedRound);
-      EEPROM.commit();
-      nextRaceRefetched = true;
-
-      if (currentMode == MODE_LIVE) {
-        updateStatus("FINISHED", C_GREEN);
-        triggerRaceFinishAnimation(lastRaceTeamID);
-      }
-    }
-  }
-
   // PATCH (fix 6 — the actual root cause of the "NO RACE TODAY" bug):
   // PERSISTENT "RACE COMPLETE, WAITING FOR NEXT RACE" RECONSTRUCTION.
   //
@@ -1607,8 +1943,7 @@ void setup() {
   // bookkeeping, but PATH C must not resurrect the TFT's RACE COMPLETE screen.
   //
   // Guarded to only apply when we're not already inside a live/next-race
-  // window (checked by the two blocks above, which run first and both
-  // return before this if either fired) and only when Jolpica gave us an
+  // window, and only when Jolpica gave us an
   // actual completed-round number this boot (>= 1); a genuine Jolpica
   // outage on a fresh boot still falls through to the old "NO RACE TODAY"
   // default further below rather than guessing.
@@ -1633,17 +1968,16 @@ void setup() {
     // eligibility window, neither of which should fire for a race that
     // finished long enough ago to have fallen out of PATH B. Leaving it at
     // its default (0) keeps this state stable until a genuinely new race
-    // is confirmed live (Pi push, WebSocket leader, or
-    // fetchNextRaceFromJolpica() finding the next round already started —
-    // see the raceFinished = false added there).
+    // is confirmed as the next current round by Jolpica.
   }
 
   // Establish race state from the schedule immediately on boot.
-  // Do not wait for Pi /update or F1 SignalR. fetchNextRaceFromJolpica()
+  // fetchNextRaceFromJolpica()
   // preserves the immediate next round even when its start time has passed,
   // which means that round is the current live race until Jolpica publishes
   // its result.
   int phase = getRacePhase();
+
   if (raceFinished) {
     raceIsLive = false;
     raceSunday = true;
@@ -1657,7 +1991,15 @@ void setup() {
     // during the race to resume live TopThree/pulse without SessionStatus.
     raceSunday = true;
     int startedRound = EEPROM.read(EEPROM_RACE_STARTED_ROUND);
-    if (startedRound == currentRaceRound) {
+    int endedRound = EEPROM.read(EEPROM_RACE_ENDED_ROUND);
+    if (endedRound == currentRaceRound) {
+      f1RaceEndPending = true;
+      f1FinishCheckRequested = true;
+      raceIsLive = false;
+      f1RaceActive = false;
+      lightsOutTriggered = true;
+      Serial.printf("BOOT: F1 reported %s ended; awaiting Jolpica result\n", currentRaceName);
+    } else if (startedRound == currentRaceRound) {
       raceIsLive = true;
       f1RaceActive = true;
       lightsOutTriggered = true;
@@ -1686,19 +2028,25 @@ void setup() {
   // PATH B, so isFinalRound/pendingWDC were silently never evaluated and
   // the WDC-pending flow could be skipped even though the season had
   // actually just ended.
-  if (!wdcConfirmed && lastCompletedRound >= totalRounds) { pendingWDC = true; isFinalRound = true; }
+  if (lastCompletedRound >= totalRounds) {
+    isFinalRound = true;
+    wdcConfirmed = false;
+    pendingWDC = true;
+    bootWaitingForJolpica = true;
+    wdcValidationDoneThisBoot = false;
+    lastJolpicaPoll = millis() - jolpicaPollInterval;
+    lastWccConfirmationPoll = millis() - wccConfirmationPollInterval;
+  }
   // PATCH (fix 6): mirrors PATH B's bookkeeping so loop()'s "next race
   // already fetched" retry logic doesn't spend the rest of the device's
   // uptime re-fetching a next race we already have (raceStartEpoch was
   // already populated by fetchNextRaceFromJolpica() above).
   if (raceFinished) nextRaceRefetched = (raceStartEpoch > 0);
   nanoReady = true;
-  // FIX 3: drawMainScreen then applyMode (applyMode redraws team card correctly)
-  drawMainScreen();
-  applyMode(currentMode);
-  if (raceFinished) {
-    updateStatus("FINISHED", C_GREEN);
-    updateInfoLine();
+  if (bootWaitingForJolpica) {
+    drawStatusLine("Loading race details...", C_YELLOW);
+  } else {
+    presentLoadedMode();
   }
 
   // Prepare the next race's current-race identity before the initial WSS gate.
@@ -1709,6 +2057,7 @@ void setup() {
 
   // Start direct F1 SignalR only inside the T-6h / current-race lifecycle gate.
   if (shouldConnectIntegratedF1()) {
+    lastF1Attempt = millis();
     startIntegratedF1();
   } else {
     Serial.printf("F1: WSS deferred; no live race. heap=%u\n", ESP.getFreeHeap());
@@ -1722,18 +2071,26 @@ void updateInfoLine() {
   if (seasonScreenActive) tft.print("SEASON COMPLETE!");
   else if (raceFinished)  tft.print("RACE COMPLETE");
   else if (raceCancelled) tft.print("RACE CANCELLED");
+  else if (f1RaceEndPending) {
+    char endedLabel[48];
+    snprintf(endedLabel, sizeof(endedLabel), "%s GP ENDED",
+             currentRaceName[0] ? currentRaceName : "RACE");
+    tft.print(endedLabel);
+  }
   else if (raceIsLive && !raceFinished) {
     const char* gp = currentRaceName[0] ? currentRaceName : raceName;
     char label[48];
     snprintf(label, sizeof(label), "%s GP IN PROGRESS", gp[0] ? gp : "CURRENT");
     tft.print(label);
   }
+  else if (raceIsGettingReady()) tft.print("GETTING READY...");
   else if (raceSunday)
     tft.print("RACE TODAY");
   else                    tft.print("NO RACE TODAY");
 }
 
-void sendTestResponse(WiFiClient &client, int code, const String &body, const char* contentType) {
+#if 0  // Retired HTTP server: no Pi endpoint or browser log mirror.
+void sendHttpResponse(WiFiClient &client, int code, const String &body, const char* contentType) {
   client.printf("HTTP/1.1 %d %s\r\n", code, code == 200 ? "OK" : "Bad Request");
   client.print("Content-Type: "); client.print(contentType); client.print("\r\n");
   client.println("Connection: close");
@@ -1742,6 +2099,7 @@ void sendTestResponse(WiFiClient &client, int code, const String &body, const ch
   client.flush();
 }
 
+#if 0  // Retired synthetic hardware-test harness; excluded from production.
 void testSaveState() {
   if (testSnapshotValid) return;
 
@@ -1808,6 +2166,8 @@ void testEnterLive(int teamID) {
   testSaveState();
   raceFinished = false;
   raceCancelled = false;
+  f1FinishReported = false;
+  f1FinishCheckRequested = false;
   raceSunday = true;
   raceIsLive = true;
   f1RaceActive = true;
@@ -2017,9 +2377,11 @@ void testResetToProductionState() {
   }
 }
 
+#endif
 
 void handleIncoming() {
   WiFiClient client = server.available();
+  if (!client) client = browserServer.available();
   if (!client) return;
   unsigned long timeout = millis();
   while (client.available() == 0) {
@@ -2033,6 +2395,33 @@ void handleIncoming() {
   }
   Serial.println("Push: " + req);
 
+  // Browser-accessible copy of the normal Serial output.  It refreshes in
+  // place and keeps the latest 4 KiB, so it is safe on the ESP8266 heap and
+  // does not require an open WebSocket or a serial monitor.
+  if (req.indexOf("GET /logs") == 0) {
+    String raw = Serial.snapshot();
+    String escaped;
+    escaped.reserve(raw.length() + 128);
+    for (size_t i = 0; i < raw.length(); ++i) {
+      char c = raw[i];
+      if      (c == '&') escaped += "&amp;";
+      else if (c == '<') escaped += "&lt;";
+      else if (c == '>') escaped += "&gt;";
+      else               escaped += c;
+    }
+    String page =
+      "<!doctype html><meta charset='utf-8'><meta http-equiv='refresh' content='2'>"
+      "<title>F1 NodeMCU logs</title><style>body{background:#101010;color:#ddd;"
+      "font:13px monospace;margin:16px}pre{white-space:pre-wrap}</style>"
+      "<h3>F1 NodeMCU — live logs</h3><p>Refreshes every 2 seconds; latest 4 KiB.</p><pre>";
+    page += escaped;
+    page += "</pre>";
+    sendHttpResponse(client, 200, page, "text/html; charset=utf-8");
+    client.stop();
+    return;
+  }
+
+  #if 0  // Retired local test HTTP endpoints.
   // ============================================================
   // LOCAL HARDWARE TEST ENDPOINTS
   // ============================================================
@@ -2272,6 +2661,9 @@ if (req.indexOf("/test/session") >= 0) {
     client.stop(); return;
   }
 
+  #endif
+
+  #if 0  // Retired Pi push endpoint; this controller is NodeMCU-only.
   if (req.indexOf("/update") >= 0) {
     auto extract = [&](String key) -> String {
       int idx = req.indexOf("?" + key + "=");
@@ -2298,7 +2690,6 @@ if (req.indexOf("/test/session") >= 0) {
       lastGPName[sizeof(lastGPName) - 1] = '\0';
       char* g = strstr(lastGPName, " Grand Prix"); if (g) *g = '\0';
     }
-    if (wdcTeamS.length() > 0) isFinalRound = true;
     // PATCH: this ran BEFORE the status=="finished" branch further down —
     // so a single combined push (status=finished&wdc_status=confirmed,
     // which is exactly how the Pi would send the actual title-deciding
@@ -2311,12 +2702,17 @@ if (req.indexOf("/test/session") >= 0) {
     if (wdcTeamS.length() > 0 && wdcStatS == "confirmed" && !wdcConfirmed) {
       int cid = getTeamID(wdcTeamS);
       if (cid >= 1 && cid <= 11) {
-        if (raceFinished) {
+        // A standings payload must not turn DISPLAY mode into the winner of
+        // an ordinary GP.  Only a confirmed, completed season finale may
+        // replace EEPROM_WDC_CHAMP.
+        if (raceFinished && isFinalRound) {
           finalizeWDCConfirmation(cid);
-        } else {
+        } else if (currentRaceRound == totalRounds || currentRound == totalRounds) {
           wdcConfirmationPending = true;
           pendingConfirmedTeamID = cid;
           Serial.println("WDC confirmed push received before race-finished — deferring celebration");
+        } else {
+          Serial.println("Ignoring WDC confirmation outside the season finale.");
         }
       }
     }
@@ -2333,7 +2729,10 @@ if (req.indexOf("/test/session") >= 0) {
       // In particular, do not start the pulse or Jolpica result polling here.
       raceCancelled = false;
       raceSunday = true;
-      raceFinished = false;
+      // A Pi "live" notification is not evidence that this board has seen
+      // Race/Started.  In particular, a delayed/stale notification from the
+      // prior GP must never erase a persisted completion state.  Only the
+      // SignalR Race/Started path clears raceFinished.
       int col = (isFinalRound && wdcTeamIDp >= 1 && wdcStatS == "projected") ? wdcTeamIDp
               : (teamID >= 1) ? teamID : lastRaceTeamID;
       currentTeamID = col;
@@ -2358,7 +2757,21 @@ if (req.indexOf("/test/session") >= 0) {
       }
 
     } else if (status == "finished") {
+      // Reject a late finish push unless it belongs to the currently tracked
+      // uncompleted race.  Previously any retained Pi request could stamp a
+      // new finish time, replay the old flag, and overwrite the next GP.
+      if (currentRaceRound <= lastKnownFinishedRound ||
+          currentRaceStartEpoch <= 0) {
+        Serial.println("Ignoring stale Pi finished push: no tracked current race.");
+        client.println("HTTP/1.1 202 Accepted");
+        client.println("Connection: close");
+        client.println();
+        client.print("IGNORED STALE FINISH");
+        client.stop();
+        return;
+      }
       raceCancelled = false; raceSunday = true; raceIsLive = false;
+      if (currentRaceRound >= totalRounds) isFinalRound = true;
       if (teamID >= 1) { currentTeamID = teamID; lastRaceTeamID = teamID; }
       if (liveMode && teamID >= 1) updateTeamDisplay(teamID, true);
       handleRaceFinished(teamID);
@@ -2463,11 +2876,54 @@ if (req.indexOf("/test/session") >= 0) {
     delay(1);
   }
   client.stop();
+  #endif
+}
+
+#endif
+
+void presentLoadedMode() {
+  bootWaitingForJolpica = false;
+  if (wdcConfirmed && (!isFinalRound || wdcValidationDoneThisBoot) &&
+      currentMode == MODE_DISPLAY &&
+      !raceIsLive && !f1RaceEndPending) {
+    seasonScreenActive = true;
+    drawSeasonEndScreen(wdcTeamID);
+    sendToNano(wdcTeamID);
+    triggerSeasonEndCelebration(wdcTeamID);
+    return;
+  }
+  drawMainScreen();
+  applyMode(currentMode);
+  if (raceFinished) {
+    updateStatus("FINISHED", C_GREEN);
+    updateInfoLine();
+  } else if (f1RaceEndPending) {
+    time_t endedAt = 0;
+    EEPROM.get(EEPROM_RACE_ENDED_TIME, endedAt);
+    time_t nowT = time(nullptr);
+    bool endedRecently = endedAt < 1700000000 ||
+      (nowT >= endedAt && difftime(nowT, endedAt) < JOLPICA_FINISH_WINDOW_SEC);
+    if (currentMode == MODE_LIVE && currentRaceRound > 0 && endedRecently) {
+      sendToNano(CMD_CHECKERED);
+      if (endedAt < 1700000000 && nowT > 1700000000)
+        EEPROM.put(EEPROM_RACE_ENDED_TIME, nowT);
+      EEPROM.commit();
+      raceAnimationPlayedThisBoot = true;
+      Serial.printf("BOOT: checkered replay for ended round %d\n", currentRaceRound);
+    }
+    updateStatus("CHECKERED - WAIT", C_YELLOW);
+    updateInfoLine();
+  }
 }
 
 void loop() {
   checkButton();
   maintainWiFi();
+  serviceSeasonEndCelebration();
+  serviceLightsOutAnimation();
+  serviceRaceFinishAnimation();
+  serviceF1RaceTransitions();
+  serviceDeferredJolpicaDetails();
 
   // ── Direct F1 SignalR client ─────────────────────────────────────────────
   // No LAN hop to another NodeMCU: F1 data is consumed directly here.
@@ -2488,17 +2944,20 @@ void loop() {
     } else if (f1Connected) {
       f1WebSocket.poll();
 
-      // SessionStatus is needed only until the first authoritative Started
-      // event. Reconnect once so the old pre-race subscription is discarded
-      // and the new socket subscribes to TopThree only.
+      // Do not rebuild TLS immediately after lights-out: that was a likely
+      // race-start reset point on the ESP8266. Add TopThree to the existing
+      // socket instead. SessionStatus stays subscribed for the real-time
+      // finish hint; SessionInfo traffic is harmless and ignored after start.
       if (f1SwitchToTopThreeOnly) {
         f1SwitchToTopThreeOnly = false;
-        Serial.println("F1: Started received — switching WSS to TopThree-only.");
-        f1WebSocket.close();
-        f1Connected = false;
-        f1ConnectionToken = "";
-        f1AwsCookie = "";
-        lastF1Attempt = millis() - F1_RECONNECT_INTERVAL;
+        String subscribe =
+          "{\"type\":1,"
+          "\"target\":\"Subscribe\","
+          "\"arguments\":[[\"TopThree\"]],"
+          "\"invocationId\":\"2\"}";
+        subscribe += char(0x1E);
+        f1WebSocket.send(subscribe);
+        Serial.println("F1: Started received — TopThree added on existing WSS.");
       }
     } else if (millis() - lastF1Attempt >= F1_RECONNECT_INTERVAL) {
       lastF1Attempt = millis();
@@ -2509,7 +2968,6 @@ void loop() {
   }
 
   // ── Autonomous race-day detection ─────────────────────────────────────────
-  // Do NOT depend solely on Pi push to set raceSunday.
   // Phase 1 = pre-race window (≤6h before), Phase 2 = race window (≤2h after).
   // Phase 3 = post-race cooldown for the CURRENT/ongoing race. Correct as
   // long as raceFinished is still false — see the PATCH note below for why
@@ -2522,7 +2980,24 @@ void loop() {
       Serial.println("Auto raceSunday = true (phase " + String(phase) + ")");
     }
   }
-  // Lights-out is now triggered only by F1 SignalR SessionStatus=Started.
+
+  // The nominal start is only a hand-off point to the live timing feed. Do
+  // not show the next GP or "LIVE" until SignalR confirms Race/Started.
+  if (raceIsGettingReady()) {
+    if (!gettingReadyDisplayed) {
+      gettingReadyDisplayed = true;
+      updateStatus("GETTING READY", C_YELLOW);
+      updateInfoLine();
+      Serial.println("Race start reached; waiting for SignalR Race/Started.");
+    }
+  } else {
+    gettingReadyDisplayed = false;
+  }
+
+  // Lights-out is triggered only by F1 SignalR SessionStatus=Started.
+  // A scheduled time is not evidence that lights-out occurred: races can be
+  // delayed, red-flagged before start, or start late. Never manufacture LIVE
+  // mode/pulsing from elapsed time.
 
   // PATCH: post-finish cleanup, the next-race refetch retry, and WDC polling
   // used to all be driven by getRacePhase()==4. That broke the moment we
@@ -2565,25 +3040,26 @@ void loop() {
   // raceStartEpoch intentionally points to the NEXT scheduled GP while a
   // race is live. Therefore finish detection must use currentRaceStartEpoch,
   // which is the separately tracked race that is actually in progress.
-  // ── Background Jolpica race-result polling: ONLY while a race is live ──
-  // The schedule/next-GP logic is deliberately separate from result polling.
-  // Once a race is confirmed finished, result polling stops completely.
-  // When the next race actually begins, raceIsLive becomes true (including
-  // after a reboot from currentRaceStartEpoch), and the 2-minute polling
-  // automatically resumes for that new race.
-  //
-  // This means the lifecycle is: idle -> no result polling;
-  // race starts -> poll every 2 min; race finishes -> stop polling;
-  // next race starts -> poll again.
-  // Only poll Jolpica for completion while the race is genuinely live.
-  // currentRaceStartEpoch/currentRaceRound identify the race actually in
-  // progress; raceStartEpoch may already refer to the NEXT GP.
+  // F1 has reported the chequered session: make one immediate official-result
+  // check, outside the WebSocket callback. If Jolpica has not published yet,
+  // the normal two-minute polling below continues.
+  if (f1FinishCheckRequested && !jolpicaBusy && WiFi.status() == WL_CONNECTED) {
+    f1FinishCheckRequested = false;
+    lastJolpicaPoll = millis();
+    Serial.println("Jolpica: immediate check after F1 finish status...");
+    checkRaceFinishViaJolpica();
+  }
+
+  // ── Background Jolpica race-result polling ─────────────────────────────
+  // Poll every two minutes once a tracked race reaches its scheduled start,
+  // whether or not SignalR delivered Race/Started. This is the NodeMCU-only
+  // recovery path for a missed start frame; it never triggers lights-out or
+  // invents a live leader. Once a result is confirmed, polling stops.
   bool resultPollingAllowed =
-      raceIsLive &&
-      f1RaceActive &&
       !raceFinished &&
       currentRaceRound > 0 &&
-      currentRaceStartEpoch > 0;
+      currentRaceStartEpoch > 0 &&
+      time(nullptr) >= currentRaceStartEpoch;
 
   // ── Background Jolpica result poll: every 2 minutes while LIVE ──────────
   // The returned completed round is compared against the persisted/known
@@ -2595,7 +3071,7 @@ void loop() {
       WiFi.status() == WL_CONNECTED &&
       millis() - lastJolpicaPoll > jolpicaPollInterval) {
     lastJolpicaPoll = millis();
-    Serial.println("Jolpica: background LIVE-race result check...");
+    Serial.println("Jolpica: tracked-race result check...");
     checkRaceFinishViaJolpica();
   }
 
@@ -2607,11 +3083,10 @@ void loop() {
   // checkWDCViaJolpica() before the season-end celebration is triggered.
   if (!jolpicaBusy &&
       isFinalRound &&
-      raceFinished &&
-      !wdcConfirmed &&
+      (!wdcConfirmed || !wdcValidationDoneThisBoot) &&
       WiFi.status() == WL_CONNECTED &&
-      millis() - lastJolpicaPoll > jolpicaPollInterval) {
-    lastJolpicaPoll = millis();
+      millis() - lastWccConfirmationPoll > wccConfirmationPollInterval) {
+    lastWccConfirmationPoll = millis();
     Serial.println("Jolpica: background final-round WDC confirmation check...");
     checkWDCViaJolpica();
   }
@@ -2621,9 +3096,21 @@ void loop() {
   // season length and current-race detection fresh while the device remains
   // powered continuously. It deliberately does not overwrite the separate
   // currentRace* state with the next GP.
+  // The current and next race are already resolved at race start, and finish
+  // handling fetches the next GP again. Avoid an unnecessary multi-request
+  // schedule refresh during live running, which could otherwise pause the
+  // TFT/button loop for several seconds every five minutes.
+  bool trackedRaceRunning =
+      !raceFinished && currentRaceRound > 0 && currentRaceStartEpoch > 0 &&
+      time(nullptr) >= currentRaceStartEpoch;
+  bool offSeasonChampion = wdcConfirmed && isFinalRound;
+  unsigned long scheduleRefreshInterval = offSeasonChampion
+      ? offSeasonDetailsInterval
+      : jolpicaScheduleRefreshInterval;
   if (!jolpicaBusy &&
+      !trackedRaceRunning &&
       WiFi.status() == WL_CONNECTED &&
-      millis() - lastJolpicaScheduleRefresh >= jolpicaScheduleRefreshInterval) {
+      millis() - lastJolpicaScheduleRefresh >= scheduleRefreshInterval) {
 
     lastJolpicaScheduleRefresh = millis();
 
@@ -2666,8 +3153,14 @@ void loop() {
     // finale, the round number resets to 1 while the previous completed round
     // is still the old season's final round. Reset the old season's WDC/season
     // screen state without requiring a reboot.
+    // Keep the confirmed champion presentation through the off-season and
+    // the next season's pre-race window. Clear it only once round 1 has
+    // genuinely started, not merely because its schedule was published.
     bool seasonRolloverDetected =
-      scheduledRound == 1 &&
+      currentRaceRound == 1 &&
+      currentRaceStartEpoch > 0 &&
+      time(nullptr) >= currentRaceStartEpoch &&
+      EEPROM.read(EEPROM_RACE_STARTED_ROUND) == 1 &&
       lastKnownFinishedRound >= totalRounds &&
       lastKnownFinishedRound > 1;
 
@@ -2727,69 +3220,113 @@ void loop() {
   }
   
   updateNextGPMarquee();
-  handleIncoming();
-  delay(50);
+  updateDriverTicker();
+  delay(5);
 }
 
 void triggerRaceFinishAnimation(int teamID) {
-  drawRaceFinishedScreen(teamID);
-  sendToNano(CMD_CHECKERED);
-  delay(9000);
-  sendToNano(teamID);
-  delay(500);
+  if (raceFinishAnimationActive || raceAnimationPlayedThisBoot) return;
+  if (teamID < 1 || teamID > 11) teamID = lastRaceTeamID;
+  raceFinishAnimationActive = true;
+  raceFinishAnimationStep = 0;
+  raceFinishAnimationChangedAt = 0;
+  raceFinishAnimationStartedAt = millis();
+  raceFinishAnimationTeamID = teamID;
   raceAnimationPlayedThisBoot = true;
-  // PATCH: removed flushPendingClients() here. It indiscriminately called
-  // .stop() on any TCP client that had queued up during the preceding
-  // 9.5s of blocking delay() — WITHOUT reading its request first. A Pi
-  // push arriving during the animation (e.g. the actual wdc_status=
-  // confirmed push, timed to land right after a finish) would be silently
-  // discarded instead of processed, permanently losing that confirmation
-  // (nothing re-sends it). handleIncoming() will pick up any queued
-  // connection normally on the next loop() pass — no flush needed.
+  tft.fillScreen(C_BLACK); // always remove boot/status text before animation
+  sendToNano(CMD_CHECKERED);
+}
+
+// Checkered presentation without delay(): Wi-Fi, Jolpica polling, buttons
+// and the watchdog continue to run throughout the visual sequence.
+void serviceRaceFinishAnimation() {
+  if (!raceFinishAnimationActive) return;
+  unsigned long now = millis();
+
+  if (raceFinishAnimationStep < 6) {
+    if (raceFinishAnimationChangedAt != 0 &&
+        now - raceFinishAnimationChangedAt < 200) return;
+    bool white = (raceFinishAnimationStep % 2 == 0);
+    tft.fillRect(0, 0, 160, 16, white ? C_WHITE : C_BLACK);
+    raceFinishAnimationChangedAt = now;
+    ++raceFinishAnimationStep;
+    return;
+  }
+
+  if (raceFinishAnimationStep == 6) {
+    drawRaceFinishedScreen(raceFinishAnimationTeamID);
+    raceFinishAnimationStep = 7;
+    return;
+  }
+
+  // Keep the final card visible for the old nine-second presentation time,
+  // but never stop processing the controller while it is on screen.
+  if (now - raceFinishAnimationStartedAt < 9000) return;
+  sendToNano(raceFinishAnimationTeamID);
   drawMainScreen();
-  updateTeamDisplay(teamID, true);
-  // PATCH: previously always hardcoded "FINISHED" here, relying on a
-  // follow-up correction in handleIncoming() to fix it to "WDC PENDING"
-  // during a season finale. That correction only existed in the Pi-push
-  // path — none of the autonomous paths (Jolpica fallback, boot replay,
-  // deferred toggle replay) went through it, so they'd briefly show the
-  // wrong status. Checking pendingWDC here makes this self-sufficient.
-  updateStatus(pendingWDC ? "WDC PENDING" : "FINISHED",
-               pendingWDC ? C_YELLOW      : C_GREEN);
+  updateTeamDisplay(raceFinishAnimationTeamID, true);
+  updateStatus(pendingWDC ? "WCC PENDING" : "FINISHED",
+               pendingWDC ? C_YELLOW : C_GREEN);
+  raceFinishAnimationActive = false;
 }
 
 void triggerSeasonEndCelebration(int champID) {
-  if (seasonAnimationPlayedThisBoot) return;
+  if (seasonAnimationPlayedThisBoot || seasonCelebrationActive) return;
   seasonAnimationPlayedThisBoot = true;
-  for (int i = 0; i < 6; i++) {
-    tft.fillScreen(C_GOLD); delay(180);
-    tft.fillScreen(C_BLACK); delay(130);
+  seasonCelebrationActive = true;
+  seasonCelebrationTeamID = champID;
+  seasonCelebrationStep = 0;
+  seasonCelebrationChangedAt = 0;
+}
+
+// One animation phase per loop pass keeps Wi-Fi, the TFT clock, and the mode
+// button responsive while the WCC celebration is running.
+void serviceSeasonEndCelebration() {
+  if (!seasonCelebrationActive) return;
+  unsigned long now = millis();
+  bool goldPhase = (seasonCelebrationStep % 2 == 0);
+  unsigned long phaseDuration = goldPhase ? 180 : 130;
+  if (seasonCelebrationChangedAt != 0 &&
+      now - seasonCelebrationChangedAt < phaseDuration) return;
+
+  if (seasonCelebrationStep < 12) {
+    tft.fillScreen(goldPhase ? C_GOLD : C_BLACK);
+    seasonCelebrationChangedAt = now;
+    seasonCelebrationStep++;
+    return;
   }
-  drawSeasonEndScreen(champID);
+
+  drawSeasonEndScreen(seasonCelebrationTeamID);
   seasonScreenActive = true;
-  sendToNano(champID); delay(300); sendToNano(CMD_CHECKERED);
+  sendToNano(seasonCelebrationTeamID);
+  sendToNano(CMD_CHECKERED);
+  seasonCelebrationActive = false;
 }
 
 void drawSeasonEndScreen(int champID) {
   tft.fillScreen(C_BLACK);
   tft.fillRect(0, 0, 160, 16, C_GOLD);
   tft.setTextColor(C_BLACK); tft.setTextSize(1);
-  tft.setCursor(4, 4); tft.print("DRIVERS CHAMPION!");
+  tft.setCursor(4, 4); tft.print("CONSTRUCTORS CHAMP!");
   tft.fillRect(0, 18, 160, 55, teamTFTColor[champID]);
   tft.setTextColor(C_BLACK); tft.setTextSize(1); tft.setCursor(8, 23);
   char yearBuf[8];
   time_t n = time(nullptr) + IST_OFFSET_SEC; // PATCH: display-only offset
   struct tm* tm_ = gmtime(&n);
   snprintf(yearBuf, sizeof(yearBuf), "%d", 1900 + tm_->tm_year);
-  tft.print("WDC "); tft.print(yearBuf); tft.print(" CHAMP'S TEAM");
+  tft.print("WCC "); tft.print(yearBuf); tft.print(" CHAMPION TEAM");
   tft.setTextSize(2);
   int nl = strlen(teamNames[champID]);
   int cx = (160 - nl * 12) / 2; if (cx < 4) cx = 4;
   tft.setCursor(cx, 34); tft.print(teamNames[champID]);
   tft.setTextSize(1);
-  char gpShort[14]; strncpy(gpShort, lastGPName, 13); gpShort[13] = '\0';
-  char gpBuf[24]; snprintf(gpBuf, sizeof(gpBuf), "Final GP: %s", gpShort);
-  tft.setCursor(8, 62); tft.print(gpBuf);
+  if (defendingWDCDriver[0]) {
+    tft.setCursor(8, 62); tft.print("WDC: "); tft.print(defendingWDCDriver);
+  } else {
+    char gpShort[14]; strncpy(gpShort, lastGPName, 13); gpShort[13] = '\0';
+    char gpBuf[24]; snprintf(gpBuf, sizeof(gpBuf), "Final GP: %s", gpShort);
+    tft.setCursor(8, 62); tft.print(gpBuf);
+  }
   tft.fillRect(0, 74, 160, 13, C_PANEL); tft.drawFastHLine(0, 74, 160, C_BORDER);
   tft.setTextColor(C_GOLD); tft.setTextSize(1); tft.setCursor(4, 78); tft.print("STATUS: CHAMPIONS!");
   tft.fillRect(0, 87, 160, 13, C_PANEL); tft.drawFastHLine(0, 87, 160, C_BORDER);
@@ -2803,17 +3340,17 @@ void drawSeasonEndScreen(int champID) {
 }
 
 void drawRaceFinishedScreen(int teamID) {
-  for (int i = 0; i < 3; i++) {
-    tft.fillRect(0, 0, 160, 16, C_WHITE); delay(200);
-    tft.fillRect(0, 0, 160, 16, C_BLACK); delay(200);
-  }
+  // A finish replay can be entered straight from the boot/status screen.
+  // Clear it first so old "Fetching…"/boot text cannot remain underneath
+  // the checkered/result presentation.
+  tft.fillScreen(C_BLACK);
   tft.fillRect(0, 0, 160, 16, C_RED);
   tft.setTextColor(C_WHITE); tft.setTextSize(1);
   tft.setCursor(4, 4); tft.print("RACE FINISHED!"); updateClock();
   tft.fillRect(0, 29, 160, 44, teamTFTColor[teamID]);
   tft.setTextColor(C_BLACK); tft.setTextSize(1); tft.setCursor(8, 33);
   char gpShort[14]; strncpy(gpShort, lastGPName, 13); gpShort[13] = '\0';
-  char label[27]; snprintf(label, sizeof(label), "WINNER | %s", gpShort); tft.print(label);
+  char label[27]; snprintf(label, sizeof(label), "LEADER AT FLAG | %s", gpShort); tft.print(label);
   tft.setTextSize(2); tft.setCursor(8, 45); tft.print(teamNames[teamID]);
   tft.fillRect(0, 99, 160, 13, C_PANEL);
   tft.setTextColor(C_GREEN); tft.setTextSize(1); tft.setCursor(4, 103); tft.print("RACE COMPLETE");
@@ -2835,7 +3372,6 @@ void drawStatusLine(const char* msg, uint16_t color) {
   tft.setTextColor(color); tft.setTextSize(1);
   int x = (160 - strlen(msg) * 6) / 2;
   tft.setCursor(x, 84); tft.print(msg);
-  delay(300);
 }
 
 void drawMainScreen() {
@@ -2858,9 +3394,17 @@ void drawMainScreen() {
   tft.drawRect(4, 29, 156, 44, C_BORDER);
   tft.setTextColor(C_GREY); tft.setTextSize(1); tft.setCursor(8, 33);
   if (currentMode == MODE_DISPLAY) {
-    tft.print(wdcConfirmed ? "WDC CHAMPION" : "DEFENDING WDC");
+    if (wdcConfirmed) {
+      char label[24];
+      snprintf(label, sizeof(label), "%d WCC CHAMPIONS!", displaySeasonYear());
+      tft.print(label);
+    } else tft.print("DEFENDING WCC");
   } else if (currentMode == MODE_LIVE) {
-    if (raceIsLive && !raceFinished) {
+    if (f1RaceEndPending) {
+      char pendingLabel[28];
+      snprintf(pendingLabel, sizeof(pendingLabel), "Last GP: %s | P1:", currentRaceName);
+      tft.print(pendingLabel);
+    } else if (raceIsLive && !raceFinished) {
         char liveLabel[28];
         snprintf(liveLabel, sizeof(liveLabel), "Leading %s GP Now:", currentRaceName);
         tft.print(liveLabel);
@@ -2898,6 +3442,7 @@ void drawMainScreen() {
     snprintf(liveLabel, sizeof(liveLabel), "%s GP IN PROGRESS", gp[0] ? gp : "CURRENT");
     tft.print(liveLabel);
   }
+  else if (raceIsGettingReady()) tft.print("GETTING READY...");
   else if (raceSunday)
     tft.print("RACE TODAY");
   else                    tft.print("NO RACE TODAY");
@@ -2905,10 +3450,15 @@ void drawMainScreen() {
   tft.fillRect(0, 113, 160, 15, C_PANEL);
   tft.setTextColor(C_DIM); tft.setCursor(4, 117);
   char rndBuf[16];
-  if (currentRound >= 1) {
+  // After a result, currentRound may already identify the next scheduled GP.
+  // The footer must continue to identify the GP that just concluded.
+  int displayedRound = raceFinished ? lastKnownFinishedRound
+                     : f1RaceEndPending ? currentRaceRound
+                     : currentRound;
+  if (displayedRound >= 1) {
       snprintf(rndBuf, sizeof(rndBuf),
                "Rnd %d/%d",
-               currentRound,
+               displayedRound,
                totalRounds);
   } else {
       snprintf(rndBuf, sizeof(rndBuf),
@@ -2920,7 +3470,7 @@ void drawMainScreen() {
 }
 
 void updateClock() {
-  if (seasonScreenActive) return;
+  if (bootWaitingForJolpica || seasonScreenActive) return;
   time_t now = time(nullptr); // true UTC — system clock (see setup())
     if (now < 100000) {
       tft.print("--:--:--");
@@ -2944,7 +3494,7 @@ void updateClock() {
 // network call — so it works every second without "checking online",
 // and it's timezone-agnostic since both sides of the diff are true UTC.
 void updateCountdown() {
-  if (seasonScreenActive) return;
+  if (bootWaitingForJolpica || seasonScreenActive) return;
   tft.fillRect(64, 116, 96, 9, C_PANEL);
   tft.setTextColor(C_WHITE); tft.setTextSize(1);
   tft.setCursor(64, 117);
@@ -2952,6 +3502,7 @@ void updateCountdown() {
   // raceStartEpoch is the NEXT GP while a race is underway. Never display
   // that future countdown over a live/current race or a completed-race state.
   if (raceIsLive && !raceFinished) { tft.print("LIVE NOW"); return; }
+  if (raceIsGettingReady()) { tft.print("GETTING READY"); return; }
   // RACE COMPLETE is a status/presentation state; the footer still shows the
   // countdown to the NEXT GP immediately after the finish.
   if (raceStartEpoch == 0) { tft.print("TBC"); return; }
@@ -2975,7 +3526,11 @@ void updateTeamDisplay(int teamID, bool isLive) {
   tft.fillRect(8, 29, 148, 14, C_PANEL);
   tft.setTextColor(C_GREY); tft.setTextSize(1); tft.setCursor(8, 33);
   if (currentMode == MODE_DISPLAY) {
-    tft.print(wdcConfirmed ? "WDC CHAMPION" : "DEFENDING WDC");
+    if (wdcConfirmed) {
+      char label[24];
+      snprintf(label, sizeof(label), "%d WCC CHAMPIONS!", displaySeasonYear());
+      tft.print(label);
+    } else tft.print("DEFENDING WCC");
 
   } else if (currentMode == MODE_LIVE) {
 
@@ -3000,8 +3555,23 @@ void updateTeamDisplay(int teamID, bool isLive) {
     tft.print("CONSTRUCTOR");
   }
   tft.fillRect(8, 43, 148, 20, C_PANEL);
-  tft.setTextColor(teamTFTColor[teamID]); tft.setTextSize(2);
-  tft.setCursor(8, 45); tft.print(teamNames[teamID]);
+  if (f1RaceEndPending && currentMode == MODE_LIVE) {
+    tft.setTextColor(C_YELLOW); tft.setTextSize(1);
+    tft.setCursor(8, 49); tft.print("PENDING");
+  } else {
+    tft.setTextColor(teamTFTColor[teamID]); tft.setTextSize(2);
+    tft.setCursor(8, 45); tft.print(teamNames[teamID]);
+  }
+  if (currentMode == MODE_DISPLAY && defendingWDCDriver[0]) {
+    tft.fillRect(8, 62, 148, 9, C_PANEL);
+    tft.setTextColor(C_WHITE); tft.setTextSize(1); tft.setCursor(8, 63);
+    tft.print("WDC: "); tft.print(defendingWDCDriver);
+  } else if (currentMode == MODE_LIVE && !raceIsLive && liveP1Tla[0] != '-') {
+    buildDriverTicker();
+    tft.fillRect(8, 62, 148, 9, C_PANEL);
+    tft.setTextColor(C_WHITE); tft.setTextSize(1); tft.setCursor(8, 63);
+    tft.print(driverTicker);
+  }
 }
 
 void updateStatus(const char* status, uint16_t color) {
@@ -3023,6 +3593,9 @@ void handleRaceFinished(int teamID) {
   if (completedRound < 1 || completedRound > 40) {
     completedRound = currentRound;
   }
+  // The finale is a property of the race that just completed, not of an
+  // arbitrary WDC field carried by a Pi update.
+  if (completedRound >= totalRounds) isFinalRound = true;
   bool firstTime = !raceFinished;
   raceFinished = true;
   raceIsLive = false;
@@ -3051,6 +3624,14 @@ void handleRaceFinished(int teamID) {
     EEPROM.write(EEPROM_LAST_RACE_ROUND, (uint8_t)completedRound);
     lastKnownFinishedRound = completedRound;
   }
+  // The marker is valid only while that exact race is underway.  Retaining
+  // it after finish made a later boot resume an old session as live (and is
+  // especially unsafe when a new season reuses a round number).
+  EEPROM.write(EEPROM_RACE_STARTED_ROUND, 0);
+  EEPROM.write(EEPROM_RACE_ENDED_ROUND, 0);
+  time_t noEndedTime = 0;
+  EEPROM.put(EEPROM_RACE_ENDED_TIME, noEndedTime);
+  f1RaceEndPending = false;
   
   // PATCH: store the actual finish-detection time exactly once for this
   // race. Duplicate finish events do not refresh the timestamp because only
@@ -3078,15 +3659,6 @@ void handleRaceFinished(int teamID) {
     triggerRaceFinishAnimation(teamID >= 1 ? teamID : lastRaceTeamID);
   else if (firstTime && currentMode == MODE_LIVE)
     updateTeamDisplay(teamID >= 1 ? teamID : lastRaceTeamID, true);
-
-  // PATCH: the checkered-flag animation (if any) has now fully played, and
-  // raceFinished is true — safe to act on a confirmation that arrived
-  // before we got here, guaranteeing checkered-flag-then-gold-screen
-  // ordering no matter which order the Pi's pushes actually arrived in.
-  if (wdcConfirmationPending) {
-    wdcConfirmationPending = false;
-    finalizeWDCConfirmation(pendingConfirmedTeamID);
-  }
 
   // PATCH: refetch the next race immediately so the countdown "resets"
   // right when we learn the race is over, instead of waiting for a
@@ -3152,10 +3724,10 @@ void connectWiFi() {
     IPAddress(8,8,8,8)         // DNS2 — Google fallback
   );
   WiFi.begin(ssid, password);
-  unsigned long start = millis();
-  while (WiFi.status() != WL_CONNECTED && millis() - start < 30000) { delay(500); Serial.print("."); }
-  Serial.println(WiFi.status() == WL_CONNECTED
-    ? " Connected: " + WiFi.localIP().toString() : " FAILED");
+  // WiFi association continues in the background. Blocking here previously
+  // made the TFT and mode button appear frozen for up to 30 seconds whenever
+  // the router briefly disappeared.
+  Serial.println(" connection started");
 }
 
 void maintainWiFi() {
@@ -3173,35 +3745,33 @@ void sendToNano(int cmd) {
   if (!nanoReady) return;
   if (cmd < 0 || cmd > 255) return;
   nanoSerial.write((uint8_t)cmd);
-  Serial.printf("-> Nano: %d\n", cmd);
+  // CMD_PULSE is a periodic keepalive, not a diagnostic event. Logging it
+  // every 2.5 seconds buries the much more important Jolpica poll/result
+  // messages in the serial monitor.
+  if (cmd != CMD_PULSE) Serial.printf("-> Nano: %d\n", cmd);
 }
 
 void checkButton() {
   bool state = digitalRead(BUTTON_PIN);
-  if (lastButtonState == HIGH && state == LOW) {
+  if (state == HIGH) {
+    if (buttonReleasedAt == 0) buttonReleasedAt = millis();
+    if (buttonLatched && millis() - buttonReleasedAt >= 100) buttonLatched = false;
+  } else {
+    buttonReleasedAt = 0;
+  }
+
+  if (!buttonLatched && lastButtonState == HIGH && state == LOW) {
     if (millis() - lastDebounce > 300) {
       lastDebounce = millis();
+      buttonLatched = true;
       if (seasonScreenActive) {
         seasonScreenActive = false; drawMainScreen(); applyMode(currentMode);
       } else {
         currentMode = (currentMode + 1) % MODE_COUNT;
         EEPROM.write(EEPROM_SAVED_MODE, currentMode); EEPROM.commit();
-        // PATCH: if we booted into a non-LIVE mode while a finish-animation
-        // replay is still eligible, play it on the FIRST transition into LIVE.
-        // The animation is consumed only for this boot via RAM.
-        if (currentMode == MODE_LIVE) {
-          int lastCompletedRound = EEPROM.read(EEPROM_LAST_RACE_ROUND);
-
-          if (raceFinishAnimEligible(lastCompletedRound)) {
-            triggerRaceFinishAnimation(lastRaceTeamID);
-            raceAnimationPlayedThisBoot = true;
-            bootFinishAnimEligible = false;
-          } else {
-            applyMode(MODE_LIVE);
-          }
-        } else {
-          applyMode(currentMode);
-        }
+        // Finish replay is a boot-only event. Never resurrect it because the
+        // user later cycles back into LIVE mode.
+        applyMode(currentMode);
       }
     }
   }
@@ -3221,8 +3791,19 @@ void applyMode(int mode) {
     if (d < 1 || d > 11) d = lastRaceTeamID;
 
     updateTeamDisplay(d, false);
-    updateStatus(wdcConfirmed ? "CHAMPIONS!" : "DEFENDING", C_YELLOW);
+    if (wdcConfirmed) {
+      char status[16];
+      snprintf(status, sizeof(status), "%d CHAMPIONS!", displaySeasonYear());
+      updateStatus(status, C_YELLOW);
+    } else {
+      updateStatus("DEFENDING", C_YELLOW);
+    }
     updateModeDisplay();
+    // If this boot began in another mode, entering DISPLAY is the one
+    // permitted opportunity to play the confirmed season celebration.
+    if (wdcConfirmed && (!isFinalRound || wdcValidationDoneThisBoot) &&
+        !seasonAnimationPlayedThisBoot)
+      triggerSeasonEndCelebration(d);
     return;
   }
 
@@ -3244,7 +3825,7 @@ void applyMode(int mode) {
       sendToNano(CMD_PULSE);
 
     int livePhase = getRacePhase();
-    if      (raceFinished && pendingWDC)        updateStatus("WDC PENDING", C_YELLOW);
+    if      (raceFinished && pendingWDC)        updateStatus("WCC PENDING", C_YELLOW);
     else if (raceFinished)                      updateStatus("FINISHED",    C_GREEN);
     else if (raceIsLive && !raceFinished)        updateStatus("LIVE",        C_GREEN);
     else if (raceSunday)                        updateStatus("RACE TODAY",  C_YELLOW);
@@ -3291,6 +3872,105 @@ void checkLightsOutCountdown() {
   // race has already started, fetchNextRaceFromJolpica() marks
   // lightsOutTriggered=true so the animation is not replayed; the normal
   // 255 pulse resumes instead.
+}
+
+// Keep display I/O out of the WebSocket callback.  Each loop pass draws one
+// frame only, so Wi-Fi, the watchdog and the button remain serviced.
+void startLightsOutAnimation(const char* statusText, uint16_t statusColor) {
+  if (lightsOutAnimationActive) return;
+
+  lightsOutStatusText = statusText;
+  lightsOutStatusColor = statusColor;
+  lightsOutAnimationActive = true;
+  lightsOutAnimationStep = 1;  // first red frame is drawn now
+  lightsOutAnimationChangedAt = millis();
+  sendToNano(CMD_LIGHTS_OUT);
+  tft.fillScreen(C_RED);
+  Serial.println("F1: non-blocking lights-out animation started.");
+}
+
+void serviceLightsOutAnimation() {
+  if (!lightsOutAnimationActive) return;
+  if (millis() - lightsOutAnimationChangedAt < 150) return;
+
+  if (lightsOutAnimationStep < 10) {
+    // Steps 1,3,5... are black; 2,4,6... are red.
+    tft.fillScreen((lightsOutAnimationStep & 1) ? C_BLACK : C_RED);
+    ++lightsOutAnimationStep;
+    lightsOutAnimationChangedAt = millis();
+    return;
+  }
+
+  lightsOutAnimationActive = false;
+  drawMainScreen();
+  updateStatus(lightsOutStatusText, lightsOutStatusColor);
+  f1SwitchToTopThreeOnly = true;
+  Serial.println("F1: lights-out animation complete; switching to TopThree.");
+}
+
+// SignalR callbacks must stay allocation- and I/O-light on ESP8266.  Apply
+// persistent state, TFT work and Nano commands here from the main loop.
+void serviceF1RaceTransitions() {
+  if (f1StartRequested) {
+    f1StartRequested = false;
+    if (currentRaceRound <= 0 || currentRaceStartEpoch <= 0 || raceFinished) return;
+
+    // First actual green-flag event of round 1 ends the off-season champion
+    // presentation.  Do not clear it merely because next year's calendar
+    // became available.
+    if (seasonScreenActive) {
+      seasonScreenActive = false;
+      if (currentRaceRound == 1 && lastKnownFinishedRound >= totalRounds) {
+        checkSeasonRollover(0);
+        lastKnownFinishedRound = 0;
+        EEPROM.write(EEPROM_LAST_RACE_ROUND, 0);
+      }
+    }
+
+    EEPROM.write(EEPROM_RACE_STARTED_ROUND, (uint8_t)currentRaceRound);
+    EEPROM.write(EEPROM_RACE_ENDED_ROUND, 0);
+    time_t noEndedTime = 0;
+    EEPROM.put(EEPROM_RACE_ENDED_TIME, noEndedTime);
+    EEPROM.write(EEPROM_SAVED_MODE, MODE_LIVE);
+    EEPROM.commit();
+
+    currentMode = MODE_LIVE;
+    f1RaceActive = true;
+    raceIsLive = true;
+    gettingReadyDisplayed = false;
+    raceSunday = true;
+    raceCancelled = false;
+    lightsOutTriggered = true;
+    f1FinishReported = false;
+    f1FinishCheckRequested = false;
+    f1RaceEndPending = false;
+    f1CurrentLeader = "";
+
+    Serial.printf("F1: persisted RACE STARTED round=%d\n", currentRaceRound);
+    startLightsOutAnimation("LIVE", C_GREEN);
+  }
+
+  if (f1CheckeredRequested) {
+    f1CheckeredRequested = false;
+    if (currentRaceRound <= 0 || raceFinished) return;
+
+    EEPROM.write(EEPROM_RACE_ENDED_ROUND, (uint8_t)currentRaceRound);
+    time_t endedNow = time(nullptr);
+    if (endedNow > 1700000000) EEPROM.put(EEPROM_RACE_ENDED_TIME, endedNow);
+    EEPROM.commit();
+
+    raceIsLive = false;
+    f1RaceActive = false;
+    f1RaceEndPending = true;
+    f1FinishCheckRequested = true;
+    if (currentMode == MODE_LIVE) {
+      // The official F1 terminal status is sufficient to show the checkered
+      // sequence immediately. Jolpica remains responsible only for formal
+      // P1–P3/result confirmation in the background.
+      triggerRaceFinishAnimation(currentTeamID);
+    }
+    Serial.println("F1: race ended; checkered played, awaiting Jolpica result.");
+  }
 }
 
 bool raceFinishedRecently() {
@@ -3342,8 +4022,11 @@ bool negotiateIntegratedF1() {
 
   WiFiClientSecure secureClient;
   secureClient.setInsecure();
-  secureClient.setBufferSizes(1024, 512);
-  secureClient.setTimeout(12000);
+  // Formula 1's negotiation response and TLS records can exceed the tiny
+  // buffers previously used here, which surfaced on the ESP8266 as HTTP -5
+  // (connection lost) while the same endpoint was otherwise reachable.
+  secureClient.setBufferSizes(2048, 1024);
+  secureClient.setTimeout(5000);
 
   HTTPClient https;
 
@@ -3355,9 +4038,12 @@ bool negotiateIntegratedF1() {
     return false;
   }
 
-  https.setTimeout(12000);
+  https.setTimeout(5000);
+  https.setReuse(false);
   https.addHeader("Content-Type", "application/json");
   https.addHeader("Origin", "https://www.formula1.com");
+  https.addHeader("User-Agent", "Mozilla/5.0");
+  https.addHeader("Accept-Encoding", "identity");
 
   int status = https.POST("{}");
   Serial.printf("F1 negotiate HTTP: %d\n", status);
@@ -3456,7 +4142,6 @@ bool connectIntegratedF1() {
 // start time has actually arrived. This is the only automatic transition
 // from between-races -> live, and it never runs while test mode is active.
 static void promoteScheduledRaceIfStarted() {
-  if (testModeActive || persistentTestModeActive) return;
   if (raceFinished) return;
   if (currentRaceStartEpoch > 0 && currentRaceRound > 0) return;
   if (scheduledRound <= 0 || raceStartEpoch <= 0) return;
@@ -3471,6 +4156,7 @@ static void promoteScheduledRaceIfStarted() {
   currentRaceRound = scheduledRound;
 
   int startedRound = EEPROM.read(EEPROM_RACE_STARTED_ROUND);
+  int endedRound = EEPROM.read(EEPROM_RACE_ENDED_ROUND);
 
   // Reaching the scheduled start does not itself trigger lights-out.
   // SessionStatus=Started remains authoritative.
@@ -3478,7 +4164,14 @@ static void promoteScheduledRaceIfStarted() {
   raceFinished = false;
   raceCancelled = false;
 
-  if (startedRound == currentRaceRound) {
+  if (endedRound == currentRaceRound) {
+    f1RaceEndPending = true;
+    f1FinishCheckRequested = true;
+    raceIsLive = false;
+    f1RaceActive = false;
+    lightsOutTriggered = true;
+    Serial.printf("F1: scheduled race is ended; awaiting Jolpica result for round %d\n", currentRaceRound);
+  } else if (startedRound == currentRaceRound) {
     raceIsLive = true;
     f1RaceActive = true;
     lightsOutTriggered = true;
@@ -3496,11 +4189,8 @@ static void promoteScheduledRaceIfStarted() {
 bool shouldConnectIntegratedF1() {
   if (WiFi.status() != WL_CONNECTED) return false;
 
-  // Never connect to real F1 from the test harness.
-  if (testModeActive || persistentTestModeActive) return false;
-
   // Once the current race is finished, its WSS stays closed.
-  if (raceFinished) return false;
+  if (raceFinished || f1RaceEndPending) return false;
 
   time_t now = time(nullptr);
   int startedRound = EEPROM.read(EEPROM_RACE_STARTED_ROUND);
@@ -3596,7 +4286,6 @@ String liveLeaderLabel() {
 }
 
 void prepareScheduledRaceForWSS() {
-  if (testModeActive || persistentTestModeActive) return;
   if (scheduledRound <= 0 || raceStartEpoch <= 0) return;
   if (currentRaceRound > 0 && currentRaceStartEpoch > 0) return;
 
@@ -3642,9 +4331,6 @@ void applyF1Leader(String team) {
     return;
   }
 
-  Serial.print("F1 P1: ");
-  Serial.println(team);
-
   // TopThree is the authoritative live-leader feed for this device.
   // Do not require SessionInfo: we intentionally subscribe only to TopThree
   // to keep the ESP8266 heap stable. The locally known race window determines
@@ -3678,32 +4364,21 @@ void applyF1Leader(String team) {
     Serial.print("New: ");
     Serial.println(team);
     Serial.println("*******************************");
-  }
 
-  // DIRECT F1 -> EXISTING LED/NANO PATH
-  // Do not rely on the Pi /update bridge for live P1.
-  // The production NodeMCU itself owns the live LED state now.
-  currentTeamID = teamID;
-
-  Serial.print("F1: LIVE P1 -> ");
-  Serial.print(team);
-  Serial.print(" (team ID ");
-  Serial.print(teamID);
-  Serial.println(")");
-
-  // Update the display immediately.
-  updateTeamDisplay(teamID, true);
-  updateInfoLine();
-
-  // Send the new constructor to the Nano immediately.
-  // Keep the existing lastSentTeam guard so repeated TopThree
-  // frames do not spam the Nano.
-  if (teamID != lastSentTeam) {
+    // Redraw and send serial/Nano data only on an actual leader change.
+    // TopThree snapshots arrive repeatedly; repainting the TFT for each one
+    // was the race-day 5-second stutter.
+    updateTeamDisplay(teamID, true);
+    updateInfoLine();
+    // The Nano's visible state can be stale after a reconnect or an
+    // interrupted lights-out sequence even when lastSentTeam is current.
+    // A confirmed P1 change must therefore always establish its colour and
+    // pulse state explicitly.
     sendToNano(teamID);
     lastSentTeam = teamID;
+    sendToNano(CMD_PULSE);
+    updateStatus("LIVE", C_GREEN);
   }
-
-  updateStatus("LIVE", C_GREEN);
 }
 
 void processF1SessionInfo(String data) {
@@ -3727,6 +4402,12 @@ void processF1SessionInfo(String data) {
 
   Serial.print("F1 Session Type: ");
   Serial.println(f1SessionType);
+
+  // Do not let a Started snapshot from practice or qualifying leak into a
+  // later Race SessionInfo update.
+  if (f1SessionType != "Race") {
+    f1SessionStartedPending = false;
+  }
 
   // SessionStatus can arrive before SessionInfo in a snapshot. If a Race
   // Started signal was already seen, complete that transition now.
@@ -3769,13 +4450,40 @@ void processF1SessionStatus(String data) {
     return;
   }
 
-  // Only Race/Started can trigger lights-out. Other session statuses are
-  // deliberately ignored for race-start purposes.
+  // A live F1 finish is an immediate UI/refresh hint, never an official race
+  // result. Defer the HTTPS call to loop() so the WebSocket callback remains
+  // short and cannot starve Wi-Fi or the watchdog.
+  // The live feed has used all three terminal labels in practice. "Ends" is
+  // only a hint: Jolpica still has to confirm the matching round before any
+  // winner, animation or socket shutdown occurs.
+  if ((status == "Ends" || status == "Finished" || status == "Finalised") &&
+      f1RaceActive && raceIsLive && !raceFinished) {
+    if (!f1FinishReported) {
+      f1FinishReported = true;
+      f1RaceEndPending = true;
+      f1CheckeredRequested = true;
+      // Stop live processing immediately; persistence, Nano and TFT work are
+      // deliberately deferred to serviceF1RaceTransitions() in loop().
+      raceIsLive = false;
+      f1RaceActive = false;
+      Serial.println("F1: race ended; checkered queued.");
+    }
+    return;
+  }
+
+  // Only Race/Started can trigger lights-out. Other statuses have no effect
+  // on the race lifecycle until Jolpica confirms an official result.
   if (status != "Started") return;
 
-  if (f1SessionType != "Race") {
+  if (f1SessionType.length() == 0) {
     f1SessionStartedPending = true;
-    Serial.println("F1: Started received; waiting for SessionInfo Type=Race...");
+    Serial.println("F1: Started received before SessionInfo; waiting for Race identity...");
+    return;
+  }
+
+  if (f1SessionType != "Race") {
+    f1SessionStartedPending = false;
+    Serial.println("F1: non-race Started ignored.");
     return;
   }
 
@@ -3805,63 +4513,41 @@ void processF1SessionStatus(String data) {
     return;
   }
 
-  // First Started for this race. Persist BEFORE the animation so a reboot
-  // during/after the animation cannot replay it.
-  EEPROM.write(EEPROM_RACE_STARTED_ROUND, (uint8_t)currentRaceRound);
-  EEPROM.commit();
-
-  Serial.printf(
-    "F1: persisted RACE STARTED round=%d\n",
-    currentRaceRound
-  );
-
-  f1RaceActive = true;
-  raceIsLive = true;
-  raceSunday = true;
-  raceFinished = false;
-  raceCancelled = false;
-  lightsOutTriggered = true;
-
-  // A real race start always enters LIVE mode. Persist that mode so a reboot
-  // during the race restores live pulsing and does not return to a manual
-  // team/display mode.
-  currentMode = MODE_LIVE;
-  EEPROM.write(EEPROM_SAVED_MODE, MODE_LIVE);
-  EEPROM.commit();
-
-  if (currentMode == MODE_LIVE) {
-    sendToNano(CMD_LIGHTS_OUT);
-
-    for (int i = 0; i < 5; i++) {
-      tft.fillScreen(C_RED);
-      delay(150);
-      tft.fillScreen(C_BLACK);
-      delay(150);
-    }
-
-    drawMainScreen();
-    updateStatus("LIVE", C_GREEN);
+  // The callback intentionally only queues this state change. Flash writes,
+  // TFT SPI and Nano serial traffic here were the likely source of the
+  // post-lights-out ESP8266 reset observed during Brazil.
+  if (!f1StartRequested) {
+    f1StartRequested = true;
+    Serial.println("F1: Race/Started received; lights-out queued.");
   }
-
-  // TopThree is deliberately not subscribed before Started, so there is no
-  // cached pre-race leader to apply here. The new TopThree-only connection
-  // will deliver the first legitimate live leader.
-  f1CurrentLeader = "";
-
-  // Replace the pre-race SessionStatus/SessionInfo subscription with a fresh
-  // TopThree-only connection. This is intentionally a reconnect rather than
-  // a second Subscribe call, so SessionStatus is genuinely removed.
-  f1SwitchToTopThreeOnly = true;
 }
 
 void processF1TopThree(String data) {
   // Avoid ArduinoJson here. TopThree frames contain a large amount of driver
   // metadata and parsing the entire frame was contributing to ESP8266 heap
-  // exhaustion. We only need the first Lines[].Team value.
+  // exhaustion. Crucially, SignalR may send a delta for P2 or P3 only, so
+  // the first Team field is not necessarily the race leader.
   int linesPos = data.indexOf("\"Lines\"");
   if (linesPos < 0) return;
 
-  int teamPos = data.indexOf("\"Team\":\"", linesPos);
+  // Accept a frame only when it contains the P1 line. If a partial P2/P3
+  // frame arrives, preserve the last known leader instead of guessing. F1
+  // also sends sparse updates keyed by zero-based line index, where "0" is
+  // P1 and Position is omitted because it did not change.
+  int p1Pos = data.indexOf("\"Position\":\"1\"", linesPos);
+  if (p1Pos < 0) p1Pos = data.indexOf("\"Position\":1", linesPos);
+  if (p1Pos < 0) p1Pos = data.indexOf("\"0\":{", linesPos);
+  if (p1Pos < 0) {
+    Serial.println("F1: TopThree delta has no P1; leader unchanged.");
+    return;
+  }
+
+  // The normal snapshot is keyed 0/1/2. Extract only short call-signs and
+  // P1's constructor from that already-received frame; never deserialize the
+  // large live payload or subscribe to another topic.
+  updateLiveTopThreeTicker(data, linesPos, p1Pos);
+
+  int teamPos = data.indexOf("\"Team\":\"", p1Pos);
   if (teamPos < 0) return;
   teamPos += 8;
 
@@ -3869,6 +4555,43 @@ void processF1TopThree(String data) {
   if (end <= teamPos) return;
 
   applyF1Leader(data.substring(teamPos, end));
+}
+
+void updateLiveTopThreeTicker(const String &data, int linesPos, int p1Pos) {
+  const char* keys[] = { "\"0\":{", "\"1\":{", "\"2\":{" };
+  char* tlas[] = { liveP1Tla, liveP2Tla, liveP3Tla };
+
+  for (uint8_t i = 0; i < 3; ++i) {
+    int linePos = data.indexOf(keys[i], linesPos);
+    if (linePos < 0) continue; // sparse delta: preserve the known entry
+    int nextLine = (i < 2)
+      ? data.indexOf(keys[i + 1], linePos + 4)
+      : data.indexOf("\"3\":{", linePos + 4);
+    int tlaPos = data.indexOf("\"Tla\":\"", linePos);
+    if (tlaPos < 0 || (nextLine >= 0 && tlaPos > nextLine)) continue;
+    tlaPos += 7;
+    int tlaEnd = data.indexOf('"', tlaPos);
+    if (tlaEnd <= tlaPos) continue;
+    String tla = data.substring(tlaPos, tlaEnd);
+    tla.toUpperCase();
+    strncpy(tlas[i], tla.c_str(), 3);
+    tlas[i][3] = '\0';
+
+    if (i == 0) {
+      int teamPos = data.indexOf("\"Team\":\"", linePos);
+      if (teamPos >= 0 && (nextLine < 0 || teamPos < nextLine)) {
+        teamPos += 8;
+        int teamEnd = data.indexOf('"', teamPos);
+        if (teamEnd > teamPos) {
+          String team = data.substring(teamPos, teamEnd);
+          strncpy(liveP1Team, team.c_str(), sizeof(liveP1Team) - 1);
+          liveP1Team[sizeof(liveP1Team) - 1] = '\0';
+        }
+      }
+    }
+  }
+
+  if (raceIsLive && !raceFinished) buildLiveTopThreeMarquee();
 }
 
 void f1OnMessage(WebsocketsMessage message) {
@@ -3911,11 +4634,9 @@ void f1OnEvent(WebsocketsEvent event, String data) {
     bool needSessionStatus =
       (currentRaceRound > 0 && startedRound != currentRaceRound);
 
-    // Before lights-out, subscribe ONLY to SessionStatus + SessionInfo.
-    // TopThree starts only after the authoritative Race/Started event. After
-    // a persisted Started event (including after reboot), subscribe ONLY to
-    // TopThree. This keeps both TopThree and SessionStatus out of the wrong
-    // lifecycle phase.
+    // Before lights-out, subscribe only to SessionStatus + SessionInfo.
+    // Afterwards TopThree drives the leader while SessionStatus supplies a
+    // finish hint; Jolpica remains the sole official result source.
     String subscribe;
     if (needSessionStatus) {
       subscribe =
@@ -3928,9 +4649,9 @@ void f1OnEvent(WebsocketsEvent event, String data) {
       subscribe =
         "{\"type\":1,"
         "\"target\":\"Subscribe\","
-        "\"arguments\":[[\"TopThree\"]],"
+        "\"arguments\":[[\"TopThree\",\"SessionStatus\"]],"
         "\"invocationId\":\"1\"}";
-      Serial.println("F1: subscribing TopThree only...");
+      Serial.println("F1: subscribing TopThree + SessionStatus...");
     }
 
     subscribe += char(0x1E);
