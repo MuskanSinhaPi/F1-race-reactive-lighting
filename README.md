@@ -8,10 +8,10 @@ During a race the strip glows in the P1 constructor's colour and pulses. Leaders
 
 ## Live simulator
 
-[![F1 lighting simulator: season finale](docs/preview-finale.gif)](https://muskansinhapi.github.io/F1-race-reactive-lighting/)
+[![F1 lighting simulator: season finale](docs/preview.gif)](https://muskansinhapi.github.io/F1-race-reactive-lighting/)
 
 **[▶ Open the interactive simulator](https://muskansinhapi.github.io/F1-race-reactive-lighting/)**
-<br>Run a race weekend or the season finale and watch the LED strip and TFT respond. A [race-weekend clip](docs/preview.gif) is also available. The simulator follows the firmware's logic, but the driver codes and names it shows are demo data.
+<br>Run a race weekend or the season finale and watch the LED strip and TFT respond. A [race-weekend clip](assets/preview-raceNew.gif) is also available. The simulator follows the firmware's logic, but the driver codes and names it shows are demo data.
 
 ---
 
