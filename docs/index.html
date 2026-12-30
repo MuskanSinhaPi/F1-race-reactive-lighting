@@ -26,19 +26,19 @@ button.go{background:var(--acc);border-color:var(--acc);color:#fff;font-weight:6
 #log b{color:#6cf;font-weight:400}#log i{color:#fc6;font-style:normal}h2{font-size:14px;margin:0 0 8px;font-weight:600}
 .hint{flex:1 1 100%;margin:0}.hint ol{margin:6px 0 0;padding-left:20px;color:var(--mut)}.hint b{color:var(--fg)}footer{max-width:1100px;margin:0 auto;padding:6px 16px 22px;display:flex;flex-wrap:wrap;gap:8px 18px;align-items:center;color:var(--mut)}footer a{color:var(--fg);font-weight:600;text-decoration:none;border:1px solid var(--bd);border-radius:6px;padding:7px 12px}footer a:hover,footer a:focus-visible{border-color:var(--acc);outline:none}
 </style></head><body>
-<header><h1>F1 race lighting simulator</h1><p>Pi → NodeMCU → Nano → 60 × WS2812B, running your firmware’s logic.</p></header>
+<header><h1>F1 race lighting simulator</h1><p>F1 live timing + Jolpica → NodeMCU → Nano → 60 × WS2812B, running your firmware’s logic.</p></header>
 <main>
 <div class="card"><canvas id="scene" width="280" height="720"></canvas></div>
 <div class="col">
 <div class="card"><h2>1.8” TFT (NodeMCU)</h2><canvas id="tft" width="480" height="384"></canvas>
-<div class="row" style="margin-top:8px"><span class="chip" id="c1">Pi / SignalR</span><span class="chip" id="c2">NodeMCU</span><span class="chip" id="c3">Nano ← <span id="rx">–</span></span><span class="chip" id="c4">LED strip</span></div></div>
+<div class="row" style="margin-top:8px"><span class="chip" id="c1">F1 SignalR / Jolpica</span><span class="chip" id="c2">NodeMCU</span><span class="chip" id="c3">Nano ← <span id="rx">–</span></span><span class="chip" id="c4">LED strip</span></div></div>
 <div class="card"><h2>Run</h2><div class="row">
-<button class="go" onclick="bootSeq()">Boot</button><button class="go" onclick="race(false)">Race weekend</button><button class="go" onclick="race(true)">Season finale + WDC</button>
+<button class="go" onclick="bootSeq()">Boot</button><button class="go" onclick="race(false)">Race weekend</button><button class="go" onclick="race(true)">Season finale + WCC</button>
 <button id="btn" onclick="press()">Mode button (D3)</button>
 <label>Speed <select id="spd"><option>1</option><option selected>2</option><option>4</option><option>8</option></select></label></div>
 <h2 style="margin-top:12px">Set live leader</h2><div class="row" id="chips"></div></div>
 <div class="card"><h2>Serial monitor</h2><div id="log"></div></div>
-<div class="card hint"><h2>How to use</h2><ol><li>Press <b>Boot</b> to see the startup screens.</li><li>Run <b>Race weekend</b> or <b>Season finale + WDC</b> and watch the strip and TFT together.</li><li>Use the <b>mode button</b> to cycle Display, Live and the 11 team colours. In the finale, press it again to dismiss the gold screen.</li><li>Click a <b>team dot</b> to set the live leader by hand. Raise <b>Speed</b> to skip ahead.</li></ol></div>
+<div class="card hint"><h2>How to use</h2><ol><li>Press <b>Boot</b> to see the startup screens.</li><li>Run <b>Race weekend</b> or <b>Season finale + WCC</b> and watch the strip and TFT together.</li><li>Use the <b>mode button</b> to cycle Display, Live and the 11 team colours. In the finale, press it again to dismiss the gold screen.</li><li>Click a <b>team dot</b> to set the live leader by hand. Raise <b>Speed</b> to skip ahead.</li></ol></div>
 </div></main>
 <footer><a href="https://github.com/MuskanSinhaPi/F1-race-reactive-lighting" target="_blank" rel="noopener">Open on GitHub</a><span>Firmware, Pi server and wiring for the real build.</span></footer>
 <script>
@@ -64,41 +64,46 @@ function ledStep(dt){let a=nano.anim,e=a?ST-a.s:0;
   if(a&&a.k=='ck'&&i<e/9000*N*1.02)o=((i+(e/250|0))%2)?[255,255,255]:[0,0,0];
   out[i]=o}}
 // ---------- Firmware state ----------
-const S={mode:1,shown:7,team:7,lastGP:'Dutch',gp:'Italian',next:'Singapore',round:16,total:24,live:false,finished:false,sunday:false,cancelled:false,pending:false,wdcOk:false,wdc:7,season:false,status:'LOADING',sc:K.green,ov:null,mx:160,raceT:172800000,final:false};
+const S={mode:1,shown:7,team:7,champ:7,drv:'Lando Norris',tla:['NOR','PIA','VER'],lastGP:'Dutch',gp:'Italian',next:'Singapore',tbc:false,round:16,total:24,live:false,ready:false,pend:false,finished:false,sunday:false,cancelled:false,pendWCC:false,wcc:false,celebDone:false,season:false,status:'LOADING',sc:K.green,ov:null,mx:160,tkx:8,raceT:172800000,final:false};
+const yr=()=>new Date().getFullYear();let tk=0;
 function log(m,c){const l=document.getElementById('log'),d=document.createElement('div');d.innerHTML=c?`<${c}>${m}</${c}>`:m;l.appendChild(d);if(l.children.length>80)l.firstChild.remove();l.scrollTop=1e9}
 function pulseChip(id){const e=document.getElementById(id);e.classList.add('on');setTimeout(()=>e.classList.remove('on'),250)}
 function sendNano(c,q){if(!q)log('-&gt; Nano: '+c);nanoCmd(c);document.getElementById('rx').textContent=c;pulseChip('c3')}
 function setStatus(s,c){S.status=s;S.sc=c}
+function celebrate(){if(S.celebDone)return;S.celebDone=true;(async()=>{await flash(K.gold,K.black,6,180,130);S.season=true;sendNano(S.champ);sendNano(99)})()}
 function applyMode(m){if(S.season)return;
- if(m==0){sendNano(0);S.shown=S.wdc;setStatus(S.wdcOk?'CHAMPIONS!':'DEFENDING',K.yel)}
+ if(m==0){sendNano(0);S.shown=S.champ;setStatus(S.wcc?yr()+' CHAMPIONS!':'DEFENDING',K.yel);if(S.wcc)celebrate()}
  else if(m==1){sendNano(S.team);S.shown=S.team;if(S.live&&!S.finished)sendNano(255,1);lastSent=S.team;
-  if(S.finished)S.pending?setStatus('WDC PENDING',K.yel):setStatus('FINISHED',K.green);
+  if(S.finished)S.pendWCC?setStatus('WCC PENDING',K.yel):setStatus('FINISHED',K.green);
   else if(S.live)setStatus('LIVE',K.green);else if(S.sunday)setStatus('RACE TODAY',K.yel);else setStatus('NO RACE',K.grey)}
  else{S.shown=m-1;sendNano(m-1);setStatus(TEAMS[m-1],TC[m-1])}}
 function applyLeader(t){S.team=t;log('F1 P1: '+TEAMS[t],'b');pulseChip('c1');if(S.mode!=1)return;S.shown=t;setStatus('LIVE',K.green);if(t!=lastSent){sendNano(t);lastSent=t;sendNano(255,1)}}
 function press(){pulseChip('c2');if(S.season){S.season=false;log('button: season screen dismissed','i');applyMode(S.mode);return}
  S.mode=(S.mode+1)%13;log('button → mode '+S.mode+' '+MODES[S.mode],'i');applyMode(S.mode)}
-function testLeader(t){if(!S.live){Object.assign(S,{live:true,sunday:true,finished:false,gp:'Test',season:false});log('TEST /test/leader?team='+TEAMS[t],'i')}applyLeader(t)}
+function testLeader(t){if(!S.live){Object.assign(S,{live:true,sunday:true,finished:false,pend:false,gp:'Test',season:false});log('(demo) leader colour test','i')}applyLeader(t)}
 async function flash(c1,c2,n,a,b){for(let i=0;i<n;i++){S.ov={k:'f',c:c1};await wait(a);S.ov={k:'f',c:c2};await wait(b)}S.ov=null}
-function reset(final){run++;S.ov=null;nano.anim=null;waiters=[];Object.assign(S,{live:false,finished:false,sunday:false,cancelled:false,pending:false,wdcOk:false,season:false,final,
- round:final?24:16,gp:final?'Abu Dhabi':'Italian',lastGP:final?'Qatar':'Dutch',next:final?'Australian':'Singapore',team:8,raceT:ST+(final?12000:10000)});S.shown=8;S.sc=K.yel}
+function reset(final){run++;S.ov=null;nano.anim=null;waiters=[];Object.assign(S,{live:false,ready:false,pend:false,finished:false,sunday:false,cancelled:false,pendWCC:false,wcc:false,celebDone:false,season:false,tbc:false,final,champ:7,tla:['NOR','PIA','VER'],tkx:8,
+ round:final?24:16,gp:final?'Abu Dhabi':'Italian',lastGP:final?'Qatar':'Dutch',next:final?'SEASON':'Singapore',team:8,raceT:ST+(final?12000:10000)});S.shown=8;S.sc=K.yel}
 function guard(){const id=run;return async ms=>{await wait(ms);if(id!==run)throw'x'}}
 async function bootSeq(){reset(false);const w=guard();try{nano.team=0;cur.forEach(c=>c[0]=c[1]=c[2]=0);S.mode=1;
  for(const m of['WiFi OK','Syncing time...','Time synced','Fetching last GP...','Fetching next GP...']){S.ov={k:'boot',m};log(m,'b');pulseChip('c2');await w(900)}
- S.ov=null;S.live=false;S.sunday=false;S.round=16;S.status='NO RACE';S.sc=K.grey;applyMode(1)}catch(e){if(e!=='x')console.error(e)}}
-async function race(final){reset(final);const w=guard();try{S.mode=1;S.sunday=false;S.raceT=ST+21608000;applyMode(1);await w(8000);log('T-6h reached: phase 1 → RACE TODAY','b');S.sunday=true;applyMode(1);log('Pi: GET /update?status=scheduled','b');pulseChip('c1');
- await w(5000);log('(demo: skipping ahead to lights-out)','i');S.raceT=ST+8000;await w(8000);
- log('F1 SessionStatus: Started → lights out','b');pulseChip('c1');sendNano(77);S.live=true;S.finished=false;
+ S.ov=null;S.status='NO RACE';S.sc=K.grey;applyMode(1)}catch(e){if(e!=='x')console.error(e)}}
+async function race(final){reset(final);const w=guard();try{S.mode=1;S.sunday=false;S.raceT=ST+21608000;applyMode(1);await w(8000);
+ log('T-6h: phase 1 → RACE TODAY','b');S.sunday=true;applyMode(1);log('F1 WSS: SessionStatus + SessionInfo','b');pulseChip('c1');
+ await w(5000);log('(demo: skipping ahead to the scheduled start)','i');S.raceT=ST+8000;await w(8000);
+ S.ready=true;setStatus('GETTING READY',K.yel);log('Start time reached; waiting for SignalR Race/Started','b');await w(6000);
+ log('F1 SessionStatus: Started → lights out','b');pulseChip('c1');S.ready=false;sendNano(77);S.live=true;S.raceT=ST+604800000;if(final)S.tbc=true;
  await flash(K.red,K.black,5,150,150);setStatus('LIVE',K.green);sendNano(S.team,1);sendNano(255,1);
- const L=final?[8,7,1,7,1,1]:[8,7,1,7,7];await w(2500);
- for(const t of L){applyLeader(t);await w(5000)}
- const win=L[L.length-1];log('Jolpica: round '+S.round+' finished, P1='+TEAMS[win],'b');pulseChip('c1');
- S.live=false;S.finished=true;S.lastGP=S.gp;S.team=win;S.raceT=ST+(final?9e9:604800000);S.shown=win;if(final)S.pending=true;
- sendNano(99);S.ov={k:'fin'};await w(9000);S.ov=null;sendNano(win);applyMode(1);
+ const L=final?[8,7,1,7,1,1]:[8,7,1,7,7];await w(2500);for(const t of L){applyLeader(t);await w(5000)}
+ const win=L[L.length-1];log('F1 SessionStatus: Ends → checkered','b');pulseChip('c1');
+ S.live=false;S.pend=true;S.shown=win;S.team=win;sendNano(99);S.ov={k:'fin',t0:ST};await w(9000);S.ov=null;sendNano(win);setStatus('FINISHED',K.green);
+ await w(14000);log('Jolpica: round '+S.round+' result, P1='+TEAMS[win],'b');pulseChip('c1');
+ S.pend=false;S.finished=true;S.lastGP=S.gp;if(final){S.pendWCC=true;S.tbc=true;setStatus('WCC PENDING',K.yel)}else S.raceT=ST+604800000;
+ await w(5000);S.tla=final?['LEC','NOR','HAM']:['PIA','NOR','RUS'];S.tkx=8;log('Jolpica podium: '+S.tla.join(' / '),'b');
  if(!final)return;
- await w(5000);log('Pi: wdc_team=McLaren wdc_status=projected','b');setStatus('WDC:McLAREN?',K.yel);pulseChip('c1');
- await w(8000);log('Jolpica standings: McLaren champion (2 polls)','b');S.wdcOk=true;S.pending=false;S.wdc=7;
- await flash(K.gold,K.black,6,180,130);S.season=true;sendNano(7);await w(300);sendNano(99);
+ await w(10000);log('WCC check: candidate McLaren (1/2)','b');await w(15000);log('WCC check: McLaren seen 2 polls → confirmed','b');
+ S.wcc=true;S.pendWCC=false;S.champ=7;await w(5000);log('WDC driver confirmed: '+S.drv,'b');await w(1500);
+ log('(demo: switching to DISPLAY mode for the celebration)','i');S.mode=0;applyMode(0);
  }catch(e){if(e!=='x')console.error(e)}}
 // ---------- TFT ----------
 const tc=document.getElementById('tft'),g=tc.getContext('2d');g.scale(3,3);
@@ -106,18 +111,24 @@ const rc=(x,y,w,h,c)=>{g.fillStyle=c;g.fillRect(x,y,w,h)};
 const tx=(s,x,y,c,z=1)=>{g.fillStyle=c;g.font=`bold ${8*z}px monospace`;g.textBaseline='top';[...String(s)].forEach((ch,i)=>g.fillText(ch,x+i*6*z,y))};
 const hl=y=>rc(0,y,160,1,K.bd);
 const clock=()=>new Date(Date.now()+19800000).toISOString().substr(11,8);
-function cdown(){if(S.live&&!S.finished)return'LIVE NOW';const d=(S.raceT-ST)/1000|0;if(d<=0)return'LIVE NOW';const p=n=>String(n).padStart(2,'0');return`${d/86400|0}d ${p(d%86400/3600|0)}:${p(d%3600/60|0)}:${p(d%60)}`}
-function label(){if(S.mode==0)return S.wdcOk?'WDC CHAMPION':'DEFENDING WDC';if(S.mode!=1)return'CONSTRUCTOR';return(S.live&&!S.finished)?`Leading ${S.gp} GP Now:`:`Last GP: ${S.lastGP.slice(0,13)} | P1:`}
-function info(){return S.season?'SEASON COMPLETE!':S.finished?'RACE COMPLETE':S.cancelled?'RACE CANCELLED':S.live?`${S.gp} GP IN PROGRESS`:S.sunday?'RACE TODAY':'NO RACE TODAY'}
+function cdown(){if(S.live)return'LIVE NOW';if(S.ready)return'GETTING READY';if(S.tbc)return'TBC';const d=(S.raceT-ST)/1000|0;if(d<=0)return'LIVE NOW';const p=n=>String(n).padStart(2,'0');return`${d/86400|0}d ${p(d%86400/3600|0)}:${p(d%3600/60|0)}:${p(d%60)}`}
+function label(){if(S.mode==0)return S.wcc?`${yr()} WCC CHAMPIONS!`:'DEFENDING WCC';if(S.mode!=1)return'CONSTRUCTOR';if(S.pend)return`Last GP: ${S.gp} | P1:`;return S.live?`Leading ${S.gp} GP Now:`:`Last GP: ${S.lastGP.slice(0,13)} | P1:`}
+function info(){return S.season?'SEASON COMPLETE!':S.finished?'RACE COMPLETE':S.cancelled?'RACE CANCELLED':S.pend?`${S.gp} GP ENDED`:S.live?`${S.gp} GP IN PROGRESS`:S.ready?'GETTING READY...':S.sunday?'RACE TODAY':'NO RACE TODAY'}
 function drawTFT(){const o=S.ov;
  if(o&&o.k=='f'){rc(0,0,160,128,o.c);return}
  if(o&&o.k=='boot'){rc(0,0,160,128,K.black);rc(0,0,160,22,K.red);tx('F1  LIVE',18,5,K.white,2);rc(0,106,160,22,K.panel);tx('LED CONTROLLER',32,112,K.grey);rc(60,30,40,40,K.orange);rc(65,35,30,30,K.black);tx('F1',68,40,K.orange,2);tx('Booting...',38,70,K.grey);tx(o.m,(160-o.m.length*6)/2,84,K.yel);return}
- if(o&&o.k=='fin'){const fl=(ST%400<200)&&(ST-0<1e12);rc(0,0,160,128,K.black);rc(0,0,160,16,fl?K.white:K.red);tx('RACE FINISHED!',4,4,fl?K.black:K.white);rc(0,29,160,44,TC[S.team]);tx(`WINNER | ${S.lastGP.slice(0,13)}`,8,33,K.black);tx(TEAMS[S.team],8,45,K.black,2);rc(0,99,160,13,K.panel);tx('RACE COMPLETE',4,103,K.green);return}
- if(S.season){rc(0,0,160,128,K.black);rc(0,0,160,16,K.gold);tx('DRIVERS CHAMPION!',4,4,K.black);rc(0,18,160,55,TC[S.wdc]);tx('WDC 2026 CHAMP\u2019S TEAM',8,23,K.black);const n=TEAMS[S.wdc];tx(n,Math.max(4,(160-n.length*12)/2),34,K.black,2);tx('Final GP: '+S.lastGP.slice(0,13),8,62,K.black);
+ if(o&&o.k=='fin'){const e=ST-o.t0;rc(0,0,160,128,K.black);if(e<1200){rc(0,0,160,16,(e/200|0)%2?K.black:K.white);return}
+  rc(0,0,160,16,K.red);tx('RACE FINISHED!',4,4,K.white);rc(0,29,160,44,TC[S.team]);tx(`LEADER AT FLAG | ${S.gp.slice(0,13)}`,8,33,K.black);tx(TEAMS[S.team],8,45,K.black,2);rc(0,99,160,13,K.panel);tx('RACE COMPLETE',4,103,K.green);return}
+ if(S.season){rc(0,0,160,128,K.black);rc(0,0,160,16,K.gold);tx('CONSTRUCTORS CHAMP!',4,4,K.black);rc(0,18,160,55,TC[S.champ]);tx(`WCC ${yr()} CHAMPION TEAM`,8,23,K.black);const n=TEAMS[S.champ];tx(n,Math.max(4,(160-n.length*12)/2),34,K.black,2);tx(S.drv?'WDC: '+S.drv:'Final GP: '+S.lastGP.slice(0,13),8,62,K.black);
   rc(0,74,160,13,K.panel);tx('STATUS: CHAMPIONS!',4,78,K.gold);rc(0,87,160,13,K.panel);tx('Press button to dismiss',4,91,K.grey);rc(0,100,160,13,K.panel);tx('SEASON COMPLETE!',4,104,K.yel);rc(0,114,160,14,K.panel);tx(`Rnd ${S.total}/${S.total} FINAL`,4,118,K.dim);return}
  const t=S.shown;rc(0,0,160,128,K.black);rc(0,0,160,16,K.red);tx('F1 LIVE',4,4,K.white);tx(clock(),98,4,K.white);
- rc(0,16,160,12,K.panel);g.save();g.beginPath();g.rect(0,16,160,12);g.clip();const mq=`NEXT GP: ${S.next} | SUN 20 DEC | 18:30 IST`;tx(mq,S.mx,20,K.white);g.restore();S.mx-=.6;if(S.mx<-mq.length*6)S.mx=160;hl(28);
- rc(0,29,4,44,TC[t]);rc(4,29,156,44,K.panel);g.strokeStyle=K.bd;g.lineWidth=1;g.strokeRect(4.5,29.5,155,43);tx(label(),8,33,K.grey);tx(TEAMS[t],8,45,TC[t],2);
+ rc(0,16,160,12,K.panel);g.save();g.beginPath();g.rect(0,16,160,12);g.clip();const mq=S.tbc?'NEXT SEASON: CALENDAR PENDING':`NEXT GP: ${S.next} | SUN 20 DEC | 18:30 IST`;tx(mq,S.mx,20,K.white);g.restore();S.mx-=.6;if(S.mx<-mq.length*6)S.mx=160;hl(28);
+ rc(0,29,4,44,TC[t]);rc(4,29,156,44,K.panel);g.strokeStyle=K.bd;g.lineWidth=1;g.strokeRect(4.5,29.5,155,43);tx(label(),8,33,K.grey);
+ if(S.pend&&S.mode==1)tx('PENDING',8,49,K.yel);else tx(TEAMS[t],8,45,TC[t],2);
+ if(S.mode==0&&S.drv)tx('WDC: '+S.drv,8,63,K.white);
+ if(S.mode==1&&!S.live&&S.tla[0]!='---'){const s=`P1 ${S.tla[0]}  |  P2 ${S.tla[1]}  |  P3 ${S.tla[2]}`,w=s.length*6;
+  while(ST-tk>=100){tk+=100;if(w>148){S.tkx--;if(S.tkx<-w)S.tkx=148}}
+  g.save();g.beginPath();g.rect(8,62,148,9);g.clip();rc(8,62,148,9,K.panel);tx(s,S.tkx,63,K.white);g.restore()}else tk=ST;
  rc(0,73,160,13,K.panel);hl(73);tx('STATUS:',4,77,K.grey);tx(S.status,52,77,S.sc);
  rc(0,86,160,13,K.panel);hl(86);tx('MODE:',4,90,K.grey);tx(MODES[S.mode],40,90,K.white);
  rc(0,99,160,13,K.panel);hl(99);tx(info(),4,103,K.grey);hl(112);rc(0,113,160,15,K.panel);tx(`Rnd ${S.round}/${S.total}`,4,117,K.dim);tx(cdown(),64,117,K.white)}
