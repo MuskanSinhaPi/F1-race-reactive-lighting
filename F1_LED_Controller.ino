@@ -90,8 +90,8 @@ Adafruit_ST7735 tft = Adafruit_ST7735(TFT_CS, TFT_DC, TFT_RST);
 #define NANO_TX    D8
 SoftwareSerial nanoSerial(NANO_RX, NANO_TX);
 
-const char* ssid     = "YOUR-WIFI-SSID";
-const char* password = "YOUR-WIFI-PASSWORD";
+const char* ssid     = "Muskan_2.4 G";
+const char* password = "8527245177";
 
 unsigned long lastWifiCheck   = 0;
 unsigned long lastClockUpdate = 0;
@@ -118,6 +118,7 @@ bool bootWaitingForJolpica = false;
 unsigned long offSeasonDetailsNotBefore = 0;
 bool wdcDriverFetchPending = false;
 unsigned long wdcDriverFetchNotBefore = 0;
+uint8_t wdcDriverFetchTries = 0;
 const unsigned long JOLPICA_FINISH_WINDOW_SEC = 43200; // 12h after race start
 int lastKnownFinishedRound = -1;
 
@@ -399,8 +400,6 @@ void drawRaceFinishedScreen(int teamID);
 void drawSeasonEndScreen(int champID);
 void updateClock();
 void handleRaceFinished(int teamID);
-void handleIncoming();
-void restorePersistentTestState();
 void buildNextGPMarquee();
 int displaySeasonYear();
 void buildLiveTopThreeMarquee();
@@ -874,7 +873,6 @@ void fetchNextRaceFromJolpica() {
   // Never fall back to round 1 and walk an entire completed season.
   int completedRound = EEPROM.read(EEPROM_LAST_RACE_ROUND);
   if (lastKnownFinishedRound > completedRound) completedRound = lastKnownFinishedRound;
-  if (currentRound > completedRound) completedRound = currentRound;
   // A confirmed final championship is an authoritative season-complete
   // marker even if an upload/reset left the single EEPROM round byte empty.
   // It prevents a later refresh from ever restarting at round 1.
@@ -1441,6 +1439,7 @@ void finalizeWDCConfirmation(int cid, const char* driverName) {
   // an old non-empty EEPROM name is not proof that it belongs to this WCC.
   wdcDriverFetchPending = true;
   wdcDriverFetchNotBefore = millis() + 5000;
+  wdcDriverFetchTries = 0;
   if (!bootWaitingForJolpica && currentMode == MODE_DISPLAY &&
       !seasonAnimationPlayedThisBoot)
     triggerSeasonEndCelebration(cid);
@@ -1475,10 +1474,19 @@ String fetchWDCDriverName() {
         ["DriverStandings"][0]["Driver"]["givenName"] = true;
   filter["MRData"]["StandingsTable"]["StandingsLists"][0]
         ["DriverStandings"][0]["Driver"]["familyName"] = true;
+  filter["MRData"]["StandingsTable"]["StandingsLists"][0]["round"] = true;
   JsonDocument doc;
   DeserializationError err = deserializeJson(doc, payload, DeserializationOption::Filter(filter));
   if (err) {
     Serial.printf("WDC driver check parse err: %s\n", err.c_str());
+    return "";
+  }
+  const char* standingsRound =
+    doc["MRData"]["StandingsTable"]["StandingsLists"][0]["round"];
+  int standingsRoundNumber = standingsRound ? atoi(standingsRound) : 0;
+  if (standingsRoundNumber < totalRounds) {
+    Serial.printf("WDC driver check: standings round %d/%d not final yet\n",
+                  standingsRoundNumber, totalRounds);
     return "";
   }
   const char* given = doc["MRData"]["StandingsTable"]["StandingsLists"][0]
@@ -1498,18 +1506,30 @@ void serviceDeferredJolpicaDetails() {
   // The driver's name is part of the confirmed champion card, so it has
   // priority over optional podium/calendar work and is not held behind their
   // 30-second TLS spacing timer.
-  if (wdcDriverFetchPending) {
-    if ((long)(millis() - wdcDriverFetchNotBefore) < 0) return;
+  if (wdcDriverFetchPending &&
+      (long)(millis() - wdcDriverFetchNotBefore) >= 0) {
     wdcDriverFetchPending = false;
     jolpicaBusy = true;
     String name = fetchWDCDriverName();
     jolpicaBusy = false;
     if (!name.length()) {
-      // A failed optional fetch never retries tightly or blocks normal use.
-      wdcDriverFetchPending = true;
-      wdcDriverFetchNotBefore = millis() + offSeasonDetailsInterval;
+      // A failed optional fetch must not freeze the boot screen or postpone
+      // podium/calendar work for six hours. Retry three times at one-minute
+      // intervals, then release the boot presentation and leave the cached
+      // name untouched.
+      if (++wdcDriverFetchTries < 3) {
+        wdcDriverFetchPending = true;
+        wdcDriverFetchNotBefore = millis() + 60000UL;
+        Serial.printf("WDC driver fetch failed; retry %u/3 in 60s\n",
+                      wdcDriverFetchTries);
+      } else {
+        Serial.println("WDC driver fetch failed after 3 tries; continuing boot");
+        if (bootWaitingForJolpica && wdcValidationDoneThisBoot)
+          presentLoadedMode();
+      }
       return;
     }
+    wdcDriverFetchTries = 0;
     strncpy(defendingWDCDriver, name.c_str(), EEPROM_WDC_DRIVER_NAME_LEN);
     defendingWDCDriver[EEPROM_WDC_DRIVER_NAME_LEN] = '\0';
     for (uint8_t i = 0; i < EEPROM_WDC_DRIVER_NAME_LEN; ++i)
@@ -1588,6 +1608,7 @@ void checkWDCViaJolpica() {
         ["DriverStandings"][0]["Driver"]["givenName"] = true;
   filter["MRData"]["StandingsTable"]["StandingsLists"][0]
         ["DriverStandings"][0]["Driver"]["familyName"] = true;
+  filter["MRData"]["StandingsTable"]["StandingsLists"][0]["round"] = true;
 
   // Use a completed body rather than parsing directly from the TLS stream.
   // The result resolver exposed an ESP8266 stream truncation/InvalidInput
@@ -1605,6 +1626,18 @@ void checkWDCViaJolpica() {
   if (err) {
     Serial.printf("WCC check: parse err: %s (body=%u bytes)\n",
                   err.c_str(), payload.length());
+    jolpicaBusy = false;
+    return;
+  }
+
+  const char* standingsRound =
+    doc["MRData"]["StandingsTable"]["StandingsLists"][0]["round"];
+  int standingsRoundNumber = standingsRound ? atoi(standingsRound) : 0;
+  if (standingsRoundNumber < totalRounds) {
+    Serial.printf("WCC check: standings round %d/%d not final yet\n",
+                  standingsRoundNumber, totalRounds);
+    pendingJolpicaWDC = 0;
+    pendingJolpicaWDCPolls = 0;
     jolpicaBusy = false;
     return;
   }
@@ -2089,797 +2122,6 @@ void updateInfoLine() {
   else                    tft.print("NO RACE TODAY");
 }
 
-#if 0  // Retired HTTP server: no Pi endpoint or browser log mirror.
-void sendHttpResponse(WiFiClient &client, int code, const String &body, const char* contentType) {
-  client.printf("HTTP/1.1 %d %s\r\n", code, code == 200 ? "OK" : "Bad Request");
-  client.print("Content-Type: "); client.print(contentType); client.print("\r\n");
-  client.println("Connection: close");
-  client.println();
-  client.print(body);
-  client.flush();
-}
-
-#if 0  // Retired synthetic hardware-test harness; excluded from production.
-void testSaveState() {
-  if (testSnapshotValid) return;
-
-  // Capture production EEPROM exactly once before any test can alter it.
-  // This makes /test/reset genuinely reversible even if an older test path
-  // accidentally reached handleRaceFinished().
-  if (!testEEPROMSnapshotValid) {
-    testSavedLastRaceEEPROM = EEPROM.read(EEPROM_LAST_RACE);
-    testSavedLastRaceRoundEEPROM = EEPROM.read(EEPROM_LAST_RACE_ROUND);
-    EEPROM.get(EEPROM_LAST_RACE_TIME, testSavedLastRaceTimeEEPROM);
-    testEEPROMSnapshotValid = true;
-  }
-
-  testSnapshotValid = true;
-  testModeActive = true;
-  testRaceIsLive = raceIsLive;
-  testRaceFinished = raceFinished;
-  testRaceSunday = raceSunday;
-  testRaceCancelled = raceCancelled;
-  testLightsOutTriggered = lightsOutTriggered;
-  testCurrentTeamID = currentTeamID;
-  testLastRaceTeamID = lastRaceTeamID;
-  strncpy(testCurrentRaceName, currentRaceName, sizeof(testCurrentRaceName)-1);
-  testCurrentRaceName[sizeof(testCurrentRaceName)-1] = '\0';
-  testCurrentRaceStartEpoch = currentRaceStartEpoch;
-  testRaceStartEpoch = raceStartEpoch;
-  strncpy(testRaceName, raceName, sizeof(testRaceName)-1);
-  testRaceName[sizeof(testRaceName)-1] = '\0';
-  testCurrentRound = currentRound;
-  testScheduledRound = scheduledRound;
-  testSeasonScreenActive = seasonScreenActive;
-}
-
-void testRestoreState() {
-  if (!testSnapshotValid) return;
-  raceIsLive = testRaceIsLive;
-  raceFinished = testRaceFinished;
-  raceSunday = testRaceSunday;
-  raceCancelled = testRaceCancelled;
-  lightsOutTriggered = testLightsOutTriggered;
-  currentTeamID = testCurrentTeamID;
-  lastRaceTeamID = testLastRaceTeamID;
-  strncpy(currentRaceName, testCurrentRaceName, sizeof(currentRaceName)-1);
-  currentRaceName[sizeof(currentRaceName)-1] = '\0';
-  currentRaceStartEpoch = testCurrentRaceStartEpoch;
-  raceStartEpoch = testRaceStartEpoch;
-  strncpy(raceName, testRaceName, sizeof(raceName)-1);
-  raceName[sizeof(raceName)-1] = '\0';
-  currentRound = testCurrentRound;
-  scheduledRound = testScheduledRound;
-  seasonScreenActive = testSeasonScreenActive;
-  testSnapshotValid = false;
-  testModeActive = false;
-  testRaceIsLive = false;
-  testRaceFinished = false;
-  testRaceSunday = false;
-  testRaceCancelled = false;
-  drawMainScreen();
-  applyMode(currentMode);
-}
-
-void testEnterLive(int teamID) {
-  if (teamID < 1 || teamID > 11) teamID = TEAM_MCLAREN;
-  testSaveState();
-  raceFinished = false;
-  raceCancelled = false;
-  f1FinishReported = false;
-  f1FinishCheckRequested = false;
-  raceSunday = true;
-  raceIsLive = true;
-  f1RaceActive = true;
-  lightsOutTriggered = true; // simulated live/reboot state: no lights-out replay
-  currentTeamID = teamID;
-  lastRaceTeamID = teamID;
-  strncpy(currentRaceName, "TEST", sizeof(currentRaceName)-1);
-  currentRaceName[sizeof(currentRaceName)-1] = '\0';
-  currentRaceStartEpoch = time(nullptr);
-  raceStartEpoch = time(nullptr) + 86400;
-  currentRound = 99;
-  scheduledRound = 100;
-  testRaceIsLive = true;
-  testRaceFinished = false;
-  testRaceSunday = true;
-  testLightsOutTriggered = true;
-  if (currentMode == MODE_LIVE) {
-    updateTeamDisplay(teamID, true);
-    updateInfoLine();
-    updateStatus("TEST LIVE", C_GREEN);
-    sendToNano(teamID);
-    lastSentTeam = teamID;
-    sendToNano(CMD_PULSE);
-  }
-  Serial.printf("TEST: LIVE mode active, team=%s\n", teamNames[teamID]);
-}
-
-void testLightsOut() {
-  testSaveState();
-  testModeActive = true;
-  if (currentMode == MODE_LIVE) {
-    sendToNano(CMD_LIGHTS_OUT);
-    lightsOutTriggered = true;
-    for (int i = 0; i < 5; i++) {
-      tft.fillScreen(C_RED); delay(150);
-      tft.fillScreen(C_BLACK); delay(150);
-    }
-    drawMainScreen();
-    updateStatus("TEST LIVE", C_GREEN);
-  }
-  Serial.println("TEST: LIGHTS OUT sequence played");
-}
-
-void testFinishTransient(int teamID) {
-  if (teamID < 1 || teamID > 11) teamID = currentTeamID;
-  if (teamID < 1 || teamID > 11) teamID = TEAM_MCLAREN;
-  testSaveState();
-  raceIsLive = false;
-  raceFinished = true;
-  raceSunday = true;
-  raceCancelled = false;
-  currentTeamID = teamID;
-  lastRaceTeamID = teamID;
-  testRaceFinished = true;
-  if (currentMode == MODE_LIVE) {
-    // Explicitly leave pulse mode before the checkered animation.
-    sendToNano(CMD_DISPLAY);
-    lastSentTeam = -1;
-    drawRaceFinishedScreen(teamID);
-    sendToNano(CMD_CHECKERED);
-    delay(9000);
-    sendToNano(teamID);
-    drawMainScreen();
-    updateTeamDisplay(teamID, true);
-    updateStatus("TEST COMPLETE", C_GREEN);
-    updateInfoLine();
-  }
-  Serial.printf("TEST: transient RACE FINISHED, winner=%s (EEPROM untouched)\n", teamNames[teamID]);
-}
-
-void testWDCProjected(int teamID) {
-  if (teamID < 1 || teamID > 11) teamID = TEAM_MCLAREN;
-  testSaveState();
-  pendingWDC = true;
-  currentTeamID = teamID;
-  if (currentMode == MODE_LIVE) {
-    updateTeamDisplay(teamID, true);
-    updateStatus("WDC PROJECTED", C_YELLOW);
-    updateInfoLine();
-  }
-  Serial.printf("TEST: WDC PROJECTED -> %s (EEPROM untouched)\n", teamNames[teamID]);
-}
-
-void testWDCConfirmed(int teamID) {
-  if (teamID < 1 || teamID > 11) teamID = TEAM_MCLAREN;
-  testSaveState();
-  wdcTeamID = teamID;
-  wdcConfirmed = true;
-  pendingWDC = false;
-  triggerSeasonEndCelebration(teamID);
-  Serial.printf("TEST: WDC CONFIRMED -> %s (EEPROM untouched)\n", teamNames[teamID]);
-}
-
-void restorePersistentTestState() {
-  if (!persistentTestModeActive) return;
-
-  // Persistent test state is deliberately isolated from production F1.
-  // NEVER allow a test reboot to open the real SignalR connection.
-  f1Connected = false;
-  f1RaceActive = false;
-  f1ConnectionToken = "";
-  f1AwsCookie = "";
-
-  if (persistentTestModeLive) {
-    testModeActive = true;
-    raceIsLive = true;
-    f1RaceActive = true;
-    raceFinished = false;
-    raceSunday = true;
-    raceCancelled = false;
-    lightsOutTriggered = true;
-    currentMode = MODE_LIVE;
-    currentTeamID = persistentTestLeaderTeam;
-    lastRaceTeamID = persistentTestLeaderTeam;
-
-    Serial.printf("TEST RECOVERY: LIVE reconstructed, team=%s. Real WSS disabled.\n",
-                  teamNames[persistentTestLeaderTeam]);
-  } else if (persistentTestModeComplete) {
-    testModeActive = true;
-    raceIsLive = false;
-    f1RaceActive = false;
-    raceFinished = true;
-    raceSunday = true;
-    raceCancelled = false;
-    lightsOutTriggered = true;
-    currentMode = MODE_LIVE;
-    currentTeamID = persistentTestLeaderTeam;
-    lastRaceTeamID = persistentTestLeaderTeam;
-
-    Serial.println("TEST RECOVERY: RACE COMPLETE reconstructed after reboot.");
-    Serial.println("TEST RECOVERY: no pulse; no lights-out replay; real WSS disabled.");
-  }
-}
-
-void testResetToProductionState() {
-  // Stop any real WSS first. Test mode must never leave a live TLS socket behind.
-  stopIntegratedF1();
-  clearPersistentTestState();
-  testSignalRSimulation = false;
-
-  // Restore production EEPROM that existed before the test harness was used.
-  // This is what prevents a synthetic finish from becoming a real boot-time
-  // RACE COMPLETE after reboot.
-  if (testEEPROMSnapshotValid) {
-    EEPROM.write(EEPROM_LAST_RACE, testSavedLastRaceEEPROM);
-    EEPROM.write(EEPROM_LAST_RACE_ROUND, testSavedLastRaceRoundEEPROM);
-    EEPROM.put(EEPROM_LAST_RACE_TIME, testSavedLastRaceTimeEEPROM);
-    EEPROM.commit();
-    testEEPROMSnapshotValid = false;
-    Serial.println("TEST: production finish EEPROM restored from pre-test snapshot.");
-  }
-  testSnapshotValid = false;
-  testModeActive = false;
-  testRaceIsLive = false;
-  testRaceFinished = false;
-  testRaceSunday = false;
-  testRaceCancelled = false;
-  testLightsOutTriggered = false;
-
-  // Reconstruct the real production schedule. This makes /test/reset safe
-  // even after a reboot, when the RAM snapshot no longer exists.
-  raceFinished = false;
-  raceIsLive = false;
-  raceSunday = false;
-  raceCancelled = false;
-  lightsOutTriggered = false;
-  f1RaceActive = false;
-  seasonScreenActive = false;
-  raceFinishedAtEpoch = 0;
-  nextRaceRefetched = false;
-  currentRaceStartEpoch = 0;
-  currentRaceRound = -1;
-  scheduledRound = -1;
-  currentRaceName[0] = '\0';
-  f1SessionType = "";
-  f1CurrentLeader = "";
-  sendToNano(CMD_DISPLAY);
-  lastSentTeam = -1;
-  scheduledRound = -1;
-
-  if (WiFi.status() == WL_CONNECTED) {
-    delay(200);
-    fetchLastRaceFromJolpica(false);
-    fetchSeasonTotal();
-    fetchNextRaceFromJolpica();
-  }
-
-  currentTeamID = lastRaceTeamID;
-  raceFinishedAtEpoch = 0;
-  raceFinished = false;
-  raceIsLive = false;
-  f1RaceActive = false;
-  nanoReady = true;
-  sendToNano(CMD_DISPLAY);
-  lastSentTeam = -1;
-  drawMainScreen();
-  applyMode(currentMode);
-  updateCountdown();
-
-  // Only the real production schedule may start F1 WSS.
-  if (shouldConnectIntegratedF1()) {
-    lastF1Attempt = millis();
-    startIntegratedF1();
-  } else {
-    Serial.printf("TEST: reset -> safe production state; WSS OFF; next GP=%s; heap=%u\n",
-                  raceName, ESP.getFreeHeap());
-  }
-}
-
-#endif
-
-void handleIncoming() {
-  WiFiClient client = server.available();
-  if (!client) client = browserServer.available();
-  if (!client) return;
-  unsigned long timeout = millis();
-  while (client.available() == 0) {
-    if (millis() - timeout > 200) { client.stop(); return; }
-  }
-  String req = "";
-  while (client.available()) {
-    String line = client.readStringUntil('\n');
-    if (req == "") req = line;
-    if (line == "\r" || line == "") break;
-  }
-  Serial.println("Push: " + req);
-
-  // Browser-accessible copy of the normal Serial output.  It refreshes in
-  // place and keeps the latest 4 KiB, so it is safe on the ESP8266 heap and
-  // does not require an open WebSocket or a serial monitor.
-  if (req.indexOf("GET /logs") == 0) {
-    String raw = Serial.snapshot();
-    String escaped;
-    escaped.reserve(raw.length() + 128);
-    for (size_t i = 0; i < raw.length(); ++i) {
-      char c = raw[i];
-      if      (c == '&') escaped += "&amp;";
-      else if (c == '<') escaped += "&lt;";
-      else if (c == '>') escaped += "&gt;";
-      else               escaped += c;
-    }
-    String page =
-      "<!doctype html><meta charset='utf-8'><meta http-equiv='refresh' content='2'>"
-      "<title>F1 NodeMCU logs</title><style>body{background:#101010;color:#ddd;"
-      "font:13px monospace;margin:16px}pre{white-space:pre-wrap}</style>"
-      "<h3>F1 NodeMCU — live logs</h3><p>Refreshes every 2 seconds; latest 4 KiB.</p><pre>";
-    page += escaped;
-    page += "</pre>";
-    sendHttpResponse(client, 200, page, "text/html; charset=utf-8");
-    client.stop();
-    return;
-  }
-
-  #if 0  // Retired local test HTTP endpoints.
-  // ============================================================
-  // LOCAL HARDWARE TEST ENDPOINTS
-  // ============================================================
-  // Examples:
-  //   /test                  -> endpoint list
-  //   /test/live?team=McLaren
-  //   /test/pulse
-  //   /test/lightsout
-  //   /test/leader?team=Ferrari
-  //   /test/finish?team=McLaren
-  //   /test/finish?team=McLaren&persist=1  (real finish path)
-  //   /test/wdc/projected?team=McLaren
-  //   /test/wdc/confirmed?team=McLaren
-  //   /test/reset
-  if (req.indexOf("GET /test") == 0) {
-    auto extractTest = [&](String key) -> String {
-      int idx = req.indexOf("?" + key + "=");
-      if (idx < 0) idx = req.indexOf("&" + key + "=");
-      if (idx < 0) return "";
-      int start = idx + key.length() + 2;
-      int end = req.indexOf('&', start);
-      if (end < 0) end = req.indexOf(' ', start);
-      if (end < 0) end = req.length();
-      String val = req.substring(start, end);
-      val.replace("+", " "); val.trim();
-      return val;
-    };
-
-    if (req.indexOf("/test/reset") >= 0) {
-      testResetToProductionState();
-      sendTestResponse(client, 200, "TEST RESET -> PRODUCTION SAFE STATE\n");
-      client.stop(); return;
-    }
-
-    // One-time recovery for devices that were previously tested with an older
-    // firmware which incorrectly wrote the synthetic finish timestamp into
-    // production EEPROM. This is deliberately explicit; normal /test/reset
-    // never erases real production history.
-    if (req.indexOf("/test/clear_finish_history") >= 0) {
-      stopIntegratedF1();
-      EEPROM.put(EEPROM_LAST_RACE_TIME, (time_t)0);
-      EEPROM.commit();
-      raceFinished = false;
-      raceIsLive = false;
-      f1RaceActive = false;
-      raceSunday = false;
-      raceFinishedAtEpoch = 0;
-      sendToNano(CMD_DISPLAY);
-      lastSentTeam = -1;
-      drawMainScreen();
-      applyMode(currentMode);
-      updateCountdown();
-      Serial.println("TEST: production finish timestamp cleared (one-time legacy test cleanup).");
-      sendTestResponse(client, 200, "LEGACY TEST FINISH TIMESTAMP CLEARED\n");
-      client.stop(); return;
-    }
-
-    String teamS = extractTest("team");
-    int teamID = teamS.length() ? getTeamID(teamS) : currentTeamID;
-    if (teamID < 1 || teamID > 11) teamID = TEAM_MCLAREN;
-
-    if (req.indexOf("/test/live") >= 0) {
-      testEnterLive(teamID);
-      sendTestResponse(client, 200, String("TEST LIVE: ") + teamNames[teamID] + "\n");
-      client.stop(); return;
-    }
-    if (req.indexOf("/test/pulse") >= 0) {
-      testSaveState();
-      sendToNano(CMD_PULSE);
-      sendTestResponse(client, 200, "TEST PULSE: 255 sent\n");
-      client.stop(); return;
-    }
-    if (req.indexOf("/test/lightsout") >= 0) {
-      testLightsOut();
-      sendTestResponse(client, 200, "TEST LIGHTS OUT: 77 sent + TFT sequence\n");
-      client.stop(); return;
-    }
-    // ------------------------------------------------------------
-    // SIGNALR LIFECYCLE TESTS
-    // These call the SAME production SessionInfo/SessionStatus handlers
-    // used by the real WebSocket path; no real race is required.
-    //
-    // /test/session?status=Started&type=Race
-    // /test/session?status=Finished
-    // /test/session?status=Finalised
-    // /test/session?status=Inactive
-    // /test/session?status=Started&type=Qualifying
-    // ------------------------------------------------------------
-        if (req.indexOf("/test/test_reset") >= 0) {
-      testResetToProductionState();
-
-      raceIsLive = false;
-      f1RaceActive = false;
-      raceFinished = false;
-      raceSunday = false;
-      raceCancelled = false;
-      lightsOutTriggered = false;
-      currentMode = MODE_LIVE;
-
-      sendTestResponse(client, 200, "TEST persistent state RESET\n");
-      client.stop(); return;
-    }
-
-    if (req.indexOf("/test/test_status") >= 0) {
-      uint8_t state = EEPROM.read(EEPROM_TEST_STATE);
-      uint8_t leader = EEPROM.read(EEPROM_TEST_LEADER);
-
-      String body = "state=" + String(state) +
-                    " live=" + String(persistentTestModeLive ? 1 : 0) +
-                    " complete=" + String(persistentTestModeComplete ? 1 : 0) +
-                    " leader=" + String(leader) +
-                    " raceIsLive=" + String(raceIsLive ? 1 : 0) +
-                    " f1RaceActive=" + String(f1RaceActive ? 1 : 0) +
-                    " raceFinished=" + String(raceFinished ? 1 : 0) + "\n";
-      sendTestResponse(client, 200, body);
-      client.stop(); return;
-    }
-
-if (req.indexOf("/test/session") >= 0) {
-      String status = extractTest("status");
-      String type   = extractTest("type");
-
-      if (status == "") {
-        sendTestResponse(client, 400,
-          "Use /test/session?status=Started&type=Race or "
-          "/test/session?status=Finished\n");
-        client.stop(); return;
-      }
-
-      // Feed the SAME production SignalR parsers, but mark the call as a
-      // synthetic test so a SessionStatus=Finished cannot invoke the real
-      // Jolpica finish resolver or contaminate production EEPROM.
-      testSignalRSimulation = true;
-
-      if (type != "") {
-        String info = "{\"SessionInfo\":{\"Type\":\"" + type + "\"}}";
-        processF1SessionInfo(info);
-      }
-
-      String statusPayload =
-        "{\"SessionStatus\":{\"Status\":\"" + status + "\"}}";
-      processF1SessionStatus(statusPayload);
-
-      testSignalRSimulation = false;
-
-      // Persist ONLY the dedicated test-state record. Production finish EEPROM
-      // is never touched by this endpoint.
-      if (status == "Started" && type == "Race") {
-        savePersistentTestState(TEST_STATE_LIVE, persistentTestLeaderTeam);
-      } else if (status == "Finished" ||
-                 status == "Finalised" ||
-                 status == "Inactive") {
-        int winner = persistentTestLeaderTeam;
-        if (winner < 1 || winner > 11) winner = TEAM_MCLAREN;
-        savePersistentTestState(TEST_STATE_COMPLETE, winner);
-      }
-
-      sendTestResponse(client, 200,
-        String("TEST SESSION: status=") + status +
-        " type=" + type + "\n");
-      client.stop(); return;
-    }
-
-    // Test the exact production leader path used by TopThree.
-    if (req.indexOf("/test/leader_signalr") >= 0) {
-      String team = extractTest("team");
-      int teamID = getTeamID(team);
-
-      if (teamID < 1 || teamID > 11) {
-        sendTestResponse(client, 400, "Unknown team\n");
-        client.stop(); return;
-      }
-
-      // Put the device into the isolated test-live state before invoking the
-      // same leader application function used by processF1TopThree().
-      testEnterLive(teamID);
-      applyF1Leader(team);
-
-      if (persistentTestModeLive) {
-        persistentTestLeaderTeam = teamID;
-        savePersistentTestState(TEST_STATE_LIVE, persistentTestLeaderTeam);
-      }
-
-      sendTestResponse(client, 200,
-        String("TEST SIGNALR LEADER: ") + team +
-        " / ID " + String(teamID) + "\n");
-      client.stop(); return;
-    }
-
-
-    if (req.indexOf("/test/leader") >= 0) {
-      testEnterLive(teamID);
-      applyF1Leader(teamNames[teamID]);
-      sendTestResponse(client, 200, String("TEST LEADER: ") + teamNames[teamID] + "\n");
-      client.stop(); return;
-    }
-    if (req.indexOf("/test/finish") >= 0) {
-      String persist = extractTest("persist");
-      if (persist == "1") {
-        handleRaceFinished(teamID);
-        sendTestResponse(client, 200, String("TEST REAL FINISH PATH: ") + teamNames[teamID] + "\n");
-      } else {
-        testFinishTransient(teamID);
-        sendTestResponse(client, 200, String("TEST TRANSIENT FINISH: ") + teamNames[teamID] + "\nEEPROM untouched\n");
-      }
-      client.stop(); return;
-    }
-    if (req.indexOf("/test/wdc/projected") >= 0) {
-      testWDCProjected(teamID);
-      sendTestResponse(client, 200, String("TEST WDC PROJECTED: ") + teamNames[teamID] + "\n");
-      client.stop(); return;
-    }
-    if (req.indexOf("/test/wdc/confirmed") >= 0) {
-      testWDCConfirmed(teamID);
-      sendTestResponse(client, 200, String("TEST WDC CONFIRMED: ") + teamNames[teamID] + "\n");
-      client.stop(); return;
-    }
-
-    String html =
-      "<html><body><h2>F1 NodeMCU Test Panel</h2>"
-      "<p><a href='/test/live?team=McLaren'>LIVE / PULSE</a></p>"
-      "<p><a href='/test/leader?team=Ferrari'>LEADER: Ferrari</a></p>"
-      "<p><a href='/test/leader?team=McLaren'>LEADER: McLaren</a></p>"
-      "<p><a href='/test/leader?team=Mercedes'>LEADER: Mercedes</a></p>"
-      "<p><a href='/test/lightsout'>LIGHTS OUT</a></p>"
-      "<p><a href='/test/session?status=Started&type=Race'>SIGNALR: RACE START</a></p>"
-      "<p><a href='/test/session?status=Finished'>SIGNALR: RACE FINISH</a></p>"
-      "<p><a href='/test/leader_signalr?team=Ferrari'>SIGNALR LEADER: Ferrari</a></p>"
-      "<p><a href='/test/leader_signalr?team=Racing%20Bulls'>SIGNALR LEADER: Racing Bulls</a></p>"
-      "<p><a href='/test/finish?team=McLaren'>RACE FINISH (transient)</a></p>"
-      "<p><a href='/test/finish?team=McLaren&persist=1'>RACE FINISH (REAL EEPROM)</a></p>"
-      "<p><a href='/test/wdc/projected?team=McLaren'>WDC PROJECTED</a></p>"
-      "<p><a href='/test/wdc/confirmed?team=McLaren'>WDC CONFIRMED</a></p>"
-      "<p><a href='/test/reset'>RESET TEST STATE</a></p>"
-      "</body></html>";
-    sendTestResponse(client, 200, html, "text/html");
-    client.stop(); return;
-  }
-
-  #endif
-
-  #if 0  // Retired Pi push endpoint; this controller is NodeMCU-only.
-  if (req.indexOf("/update") >= 0) {
-    auto extract = [&](String key) -> String {
-      int idx = req.indexOf("?" + key + "=");
-      if (idx < 0) idx = req.indexOf("&" + key + "=");
-      if (idx < 0) return "";
-      int start = idx + key.length() + 2;
-      int end   = req.indexOf('&', start);
-      if (end < 0) end = req.indexOf(' ', start);
-      if (end < 0) end = req.length();
-      String val = req.substring(start, end);
-      val.replace("+", " "); val.trim();
-      return val;
-    };
-    String team     = extract("team");
-    String status   = extract("status");
-    String gp       = extract("gp");
-    String wdcTeamS = extract("wdc_team");
-    String wdcStatS = extract("wdc_status");
-    Serial.printf("  team:%s status:%s gp:%s wdc:%s(%s)\n",
-                  team.c_str(), status.c_str(), gp.c_str(),
-                  wdcTeamS.c_str(), wdcStatS.c_str());
-    if (gp.length() > 0) {
-      strncpy(lastGPName, gp.c_str(), sizeof(lastGPName) - 1);
-      lastGPName[sizeof(lastGPName) - 1] = '\0';
-      char* g = strstr(lastGPName, " Grand Prix"); if (g) *g = '\0';
-    }
-    // PATCH: this ran BEFORE the status=="finished" branch further down —
-    // so a single combined push (status=finished&wdc_status=confirmed,
-    // which is exactly how the Pi would send the actual title-deciding
-    // push) fired the gold season-end celebration BEFORE the checkered
-    // flag animation even started, reversing the intended sequence. Now
-    // deferred to handleRaceFinished() (which runs after this) whenever
-    // raceFinished isn't already true — that covers both the same-push
-    // case and a confirmation that genuinely arrives before the
-    // finished push on the network.
-    if (wdcTeamS.length() > 0 && wdcStatS == "confirmed" && !wdcConfirmed) {
-      int cid = getTeamID(wdcTeamS);
-      if (cid >= 1 && cid <= 11) {
-        // A standings payload must not turn DISPLAY mode into the winner of
-        // an ordinary GP.  Only a confirmed, completed season finale may
-        // replace EEPROM_WDC_CHAMP.
-        if (raceFinished && isFinalRound) {
-          finalizeWDCConfirmation(cid);
-        } else if (currentRaceRound == totalRounds || currentRound == totalRounds) {
-          wdcConfirmationPending = true;
-          pendingConfirmedTeamID = cid;
-          Serial.println("WDC confirmed push received before race-finished — deferring celebration");
-        } else {
-          Serial.println("Ignoring WDC confirmation outside the season finale.");
-        }
-      }
-    }
-    if (wdcTeamS.length() > 0 && wdcStatS == "projected" && !wdcConfirmed)
-      pendingWDC = true;
-
-    int teamID     = getTeamID(team);
-    int wdcTeamIDp = getTeamID(wdcTeamS);
-    bool liveMode  = (currentMode == MODE_LIVE);
-
-    if (status == "live") {
-      // Pi live is useful as supplemental leader/state information, but it
-      // is NOT the lights-out trigger. SessionStatus=Started is authoritative.
-      // In particular, do not start the pulse or Jolpica result polling here.
-      raceCancelled = false;
-      raceSunday = true;
-      // A Pi "live" notification is not evidence that this board has seen
-      // Race/Started.  In particular, a delayed/stale notification from the
-      // prior GP must never erase a persisted completion state.  Only the
-      // SignalR Race/Started path clears raceFinished.
-      int col = (isFinalRound && wdcTeamIDp >= 1 && wdcStatS == "projected") ? wdcTeamIDp
-              : (teamID >= 1) ? teamID : lastRaceTeamID;
-      currentTeamID = col;
-      if (teamID >= 1 && teamID <= 11) {
-        f1CurrentLeader = team;
-      }
-
-      if (f1RaceActive && lightsOutTriggered) {
-        // SessionStatus has already established the live race, so a later Pi
-        // live update may update the current leader/display, but still never
-        // replays lights-out.
-        if (liveMode) {
-          updateTeamDisplay(col, true);
-          updateInfoLine();
-          if (col != lastSentTeam) { sendToNano(col); lastSentTeam = col; }
-          updateStatus(wdcTeamIDp >= 1 && wdcStatS == "projected" ? "WDC LIVE!" : "LIVE", C_GREEN);
-        } else {
-          lastSentTeam = col;
-        }
-      } else {
-        Serial.println("Pi LIVE received before SessionStatus=Started; waiting for authoritative race start.");
-      }
-
-    } else if (status == "finished") {
-      // Reject a late finish push unless it belongs to the currently tracked
-      // uncompleted race.  Previously any retained Pi request could stamp a
-      // new finish time, replay the old flag, and overwrite the next GP.
-      if (currentRaceRound <= lastKnownFinishedRound ||
-          currentRaceStartEpoch <= 0) {
-        Serial.println("Ignoring stale Pi finished push: no tracked current race.");
-        client.println("HTTP/1.1 202 Accepted");
-        client.println("Connection: close");
-        client.println();
-        client.print("IGNORED STALE FINISH");
-        client.stop();
-        return;
-      }
-      raceCancelled = false; raceSunday = true; raceIsLive = false;
-      if (currentRaceRound >= totalRounds) isFinalRound = true;
-      if (teamID >= 1) { currentTeamID = teamID; lastRaceTeamID = teamID; }
-      if (liveMode && teamID >= 1) updateTeamDisplay(teamID, true);
-      handleRaceFinished(teamID);
-      if (liveMode) {
-        updateInfoLine();
-        if (!wdcConfirmed && isFinalRound) {
-          if (wdcTeamIDp >= 1 && wdcStatS == "projected") {
-            char msg[16]; snprintf(msg, sizeof(msg), "WDC:%s?", teamNames[wdcTeamIDp]);
-            updateStatus(msg, C_YELLOW);
-          } else { updateStatus("WDC PENDING", C_YELLOW); }
-        }
-      }
-
-    } else if (status == "delayed") {
-        raceCancelled = false;
-        currentTeamID = lastRaceTeamID;
-    
-        if (liveMode) {
-            updateTeamDisplay(lastRaceTeamID, true);
-            updateStatus("RAIN DELAY", C_YELLOW);
-            updateInfoLine();
-    
-            if ((raceIsLive && !raceFinished) && !raceFinished)
-                sendToNano(CMD_PULSE);
-        }
-    } else if (status == "cancelled") {
-      raceCancelled = true; raceSunday = false; raceIsLive = false;
-      // A cancellation update may refer to the upcoming GP after a previous
-      // race has already finished. Preserve RACE COMPLETE in that case; a
-      // new live race is the event that clears raceFinished.
-      lightsOutTriggered = false; raceAnimationPlayedThisBoot = false;
-      seasonAnimationPlayedThisBoot = false; isFinalRound = false; pendingWDC = false;
-      currentTeamID = lastRaceTeamID;
-      if (liveMode) {
-        updateStatus("CANCELLED", C_RED); updateInfoLine(); drawMainScreen();
-        if (lastGPName[0] != '\0') {
-          tft.fillRect(8, 29, 148, 14, C_PANEL);
-          tft.setTextColor(C_GREY); tft.setTextSize(1); tft.setCursor(8, 33);
-          char label[27], gpShort[14]; strncpy(gpShort, lastGPName, 13); gpShort[13] = '\0';
-          snprintf(label, sizeof(label), "Cancelled: %s", gpShort); tft.print(label);
-        }
-        sendToNano(CMD_DISPLAY);
-      }
-
-    } else if (status == "postponed") {
-      raceCancelled = false; currentTeamID = lastRaceTeamID; raceIsLive = false;
-      if (liveMode) {
-        updateTeamDisplay(lastRaceTeamID, true);
-        updateStatus("POSTPONED", C_RED); updateInfoLine();
-        if (lastGPName[0] != '\0') {
-          tft.fillRect(8, 29, 148, 14, C_PANEL);
-          tft.setTextColor(C_GREY); tft.setTextSize(1); tft.setCursor(8, 33);
-          char label[27], gpShort[14]; strncpy(gpShort, lastGPName, 13); gpShort[13] = '\0';
-          snprintf(label, sizeof(label), "Postponed: %s", gpShort); tft.print(label);
-        }
-      }
-
-    } else if (status == "scheduled") {
-      // PATCH: "scheduled" just means ESPN has a scoreboard entry for the
-      // upcoming race — it fires as soon as that entry appears (a day or
-      // more out), not when the race is actually imminent. Only flip
-      // raceSunday true once we're actually within the pre-race/live window
-      // (same phase gate used everywhere else in the sketch). Don't force
-      // it false either — if we're already past that gate for some reason,
-      // a stale "scheduled" push shouldn't retract it.
-      int phase = getRacePhase();
-      if (phase == 1 || phase == 2) {
-        raceSunday = true;
-      }
-      raceCancelled = false;
-      // Do NOT clear raceFinished here. A scheduled push can describe the
-      // upcoming GP for days after the previous race has finished. The
-      // persistent RACE COMPLETE state is cleared only when the next race is
-      // actually confirmed live (Pi live push / Jolpica current-race state).
-      raceIsLive    = false;
-
-      // Seed current team from Pi if provided (handles Mercedes→McLaren case)
-      if (teamID >= 1) {
-        currentTeamID = teamID;
-      } else {
-        currentTeamID = lastRaceTeamID;
-      }
-
-    } else if (status == "idle") {
-      raceSunday = false; raceCancelled = false; raceIsLive = false;
-      // Preserve RACE COMPLETE between race weekends. Only a genuinely live
-      // next-race signal clears raceFinished.
-      currentTeamID = lastRaceTeamID;           // keep last known colour
-      if (liveMode) {
-        updateTeamDisplay(lastRaceTeamID, true);
-        updateStatus("NO RACE", C_GREY);
-        updateInfoLine();
-      }
-    }
-
-    client.println("HTTP/1.1 200 OK");
-    client.println("Content-Type: text/plain");
-    client.println("Connection: close");
-    client.println();
-    client.print("OK");
-    client.flush();
-    delay(1);
-  }
-  client.stop();
-  #endif
-}
-
-#endif
 
 void presentLoadedMode() {
   bootWaitingForJolpica = false;
@@ -2924,6 +2166,10 @@ void loop() {
   serviceRaceFinishAnimation();
   serviceF1RaceTransitions();
   serviceDeferredJolpicaDetails();
+  // Never leave the TFT on the boot/loading screen indefinitely when Jolpica
+  // is unreachable. Deferred jobs continue in the background after this.
+  if (bootWaitingForJolpica && millis() >= 90000UL)
+    presentLoadedMode();
 
   // ── Direct F1 SignalR client ─────────────────────────────────────────────
   // No LAN hop to another NodeMCU: F1 data is consumed directly here.
@@ -3321,7 +2567,7 @@ void drawSeasonEndScreen(int champID) {
   tft.setCursor(cx, 34); tft.print(teamNames[champID]);
   tft.setTextSize(1);
   if (defendingWDCDriver[0]) {
-    tft.setCursor(8, 62); tft.print("WDC: "); tft.print(defendingWDCDriver);
+    tft.setCursor(8, 62); tft.print("WDC:"); tft.print(defendingWDCDriver);
   } else {
     char gpShort[14]; strncpy(gpShort, lastGPName, 13); gpShort[13] = '\0';
     char gpBuf[24]; snprintf(gpBuf, sizeof(gpBuf), "Final GP: %s", gpShort);
@@ -3565,7 +2811,7 @@ void updateTeamDisplay(int teamID, bool isLive) {
   if (currentMode == MODE_DISPLAY && defendingWDCDriver[0]) {
     tft.fillRect(8, 62, 148, 9, C_PANEL);
     tft.setTextColor(C_WHITE); tft.setTextSize(1); tft.setCursor(8, 63);
-    tft.print("WDC: "); tft.print(defendingWDCDriver);
+    tft.print("WDC:"); tft.print(defendingWDCDriver);
   } else if (currentMode == MODE_LIVE && !raceIsLive && liveP1Tla[0] != '-') {
     buildDriverTicker();
     tft.fillRect(8, 62, 148, 9, C_PANEL);
@@ -3937,6 +3183,7 @@ void serviceF1RaceTransitions() {
     currentMode = MODE_LIVE;
     f1RaceActive = true;
     raceIsLive = true;
+    buildDriverTicker();
     gettingReadyDisplayed = false;
     raceSunday = true;
     raceCancelled = false;
