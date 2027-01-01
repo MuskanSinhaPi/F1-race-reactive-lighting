@@ -338,7 +338,7 @@ Button behaviour:
 | Path | Condition | What happens |
 |------|-----------|--------------|
 | **A** Season end | Champion stored and season-end timestamp < 12 h old | Finale state restored. In DISPLAY mode the gold screen and celebration are restored; in any other mode the main screen is shown. No live socket |
-| **B** Recent finish | Race-finish timestamp < 12 h old | Re-confirms the result with Jolpica (handles post-race disqualifications), fetches the next GP, replays the checkered animation once if the saved mode is LIVE. After a finale, the champion is re-validated first (status line `Loading race details...`). No live socket |
+| **B** Recent finish | Race-finish timestamp < 12 h old | Re-confirms the result with Jolpica (handles post-race disqualifications), fetches the next GP, replays the checkered animation once if the saved mode is LIVE. After a finale, the champion is also re-validated. No live socket |
 | **C** Normal | Everything else | Fetches the last result and season length, finds the next GP, resolves current-race state from the schedule, then opens the F1 socket only if inside the race window |
 
 Path C details:
@@ -437,11 +437,15 @@ The display's champion is the **Constructors' Champion**.
 | 40 | RACE_ENDED_ROUND | Round whose end the feed reported (awaiting the official result) |
 | 42–45 | RACE_ENDED_TIME | Epoch when the feed reported the end |
 | 46 | WCC_CONFIRMED_FLAG | `0x5C` when this season's champion is confirmed |
+| 47 | CELEBRATION_ARMED | `0x5D` while the champion presentation is active |
 | 48–78 | WDC_DRIVER_NAME | Drivers' champion name (up to 31 chars) |
 | 80–81 | JOLPICA_SEASON | Season year, used to detect a rollover |
+| 82–83 | CHAMPION_YEAR | Season year of the confirmed champion |
 | 84–95 | LAST_PODIUM_TLA | Three 4-byte driver codes (P1–P3) |
 
 Addresses 36–38 belonged to the retired test mode and are unused. Stored timestamps are validated on read: anything below 1,700,000,000 (unsynced clock) or in the future is ignored.
+
+The three timestamps are stored as 4-byte `uint32_t` values through `getEpoch()` and `putEpoch()`. Don't use `EEPROM.put()` with a `time_t` here: it is 8 bytes on ESP8266 core 3.x and would overwrite neighbouring fields.
 
 ---
 
@@ -454,11 +458,11 @@ Addresses 36–38 belonged to the retired test mode and are unused. Stored times
 | Jolpica | `/ergast/f1/current/<round>.json` | Race name, round, UTC start (scans from the last completed round) |
 | Jolpica | `/ergast/f1/current/last/results.json?limit=1` | Winner, GP, round |
 | Jolpica | `/ergast/f1/current/last/results.json?limit=3` | Podium driver codes |
-| Jolpica | `/ergast/f1/current/constructorStandings/1.json?limit=1` | Constructors' champion confirmation |
-| Jolpica | `/ergast/f1/current/driverStandings/1.json?limit=1` | Drivers' champion name |
+| Jolpica | `/ergast/f1/<season>/constructorStandings/1.json?limit=1` | Constructors' champion confirmation |
+| Jolpica | `/ergast/f1/<season>/driverStandings/1.json?limit=1` | Drivers' champion name |
 | Jolpica | `/ergast/f1/<next season>/1.json` | First race of the next season (off-season) |
 
-No API keys are required. Jolpica requests carry a `User-Agent` of `F1LiveController/1.0`, use no keep-alive, take one attempt per round with a 5 s timeout, and are serialised with a busy lock.
+No API keys are required. Jolpica requests carry a `User-Agent` of `F1LiveController/1.0`, use no keep-alive, take one attempt per round with a 5 s timeout (2.5 s for the driver standings), and are serialised with a busy lock.
 
 ---
 
@@ -589,16 +593,16 @@ It needs two identical constructor-standings polls, 15 s apart. If Jolpica hasn'
 It plays only in **DISPLAY** mode. Press the button until the mode reads `DISPLAY`.
 
 **`Final GP:` shown instead of `WDC: <name>`**
-The driver name hasn't been fetched yet. It is requested a few seconds after the champion is confirmed and retried later if it fails.
+The driver name hasn't been fetched yet. It is requested a few seconds after the champion is confirmed, with up to three attempts one minute apart.
 
 **Podium ticker empty (`---`)**
-The three-place result hasn't been fetched yet. It is requested a few seconds after the official result, and again on a normal boot when needed.
+The three-place result hasn't been fetched yet. It is requested a few seconds after the official result. A later boot fetches it again only once the season is complete; otherwise the saved codes are used.
 
 ---
 
 ## Known limitations
 
-- The code isn't tested for robustness for a board that is powered on continuously during the season and between races. It has been programmed with the assumption that it is <br> switched on for few hours on race weekends.  
+- The code isn't tested for robustness for a board that is powered on continuously during the season and between races. It has been programmed with the assumption that it is <br> switched on for few hours on race weekends.
 - **TLS certificates are not verified** (`setInsecure()`) for both Jolpica and F1 connections. Acceptable for a read-only display, but be aware of it.
 - The F1 live-timing endpoint is undocumented and may change without notice.
 - The official winner, podium and champion depend on Jolpica's publishing delay. The checkered animation does not (it follows the live feed's end-of-session signal), but the winner's colour and driver codes do.
