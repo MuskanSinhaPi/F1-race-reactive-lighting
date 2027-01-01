@@ -598,6 +598,7 @@ The three-place result hasn't been fetched yet. It is requested a few seconds af
 
 ## Known limitations
 
+- The code isn't tested for robustness for a system that is powered on continuously during the season and between races. It has been programmed with the assumption that it is <br> switched on for few hours on race weekends.  
 - **TLS certificates are not verified** (`setInsecure()`) for both Jolpica and F1 connections. Acceptable for a read-only display, but be aware of it.
 - The F1 live-timing endpoint is undocumented and may change without notice.
 - The official winner, podium and champion depend on Jolpica's publishing delay. The checkered animation does not (it follows the live feed's end-of-session signal), but the winner's colour and driver codes do.
