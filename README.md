@@ -610,6 +610,7 @@ The three-place result hasn't been fetched yet. It is requested a few seconds af
 - Delay, cancellation and postponement notices are not shown. They previously came from the retired Pi push.
 - Team renames or new entrants require code changes on both boards (see [Team-name matching](#team-name-matching)).
 - The 12-hour windows (post-race `RACE COMPLETE`, boot replay, season-screen restore) are fixed constants.
+- Code isn't robust for handling the previous edition's champions after missing the entire season and being powered on next year directly. That will need to be handled manually for now. Hence, switch the board on at max in December before the new year to save champions data, that persist until the first gp of next year's edition is raced.
 
 ---
 
